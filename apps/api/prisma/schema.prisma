@@ -1,0 +1,98 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  RECEIVER
+  DRIVER
+}
+
+enum OrderStatus {
+  SUBMITTED
+  PRICED_PENDING_APPROVAL
+  APPROVED_PREPARING
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+  REJECTED
+}
+
+enum CollectionMethod {
+  CASH
+  TRANSFER
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  phone        String?
+  passwordHash String
+  role         Role
+  active       Boolean  @default(true)
+  assigned     Order[]  @relation("AssignedDriver")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Order {
+  id                 String          @id @default(cuid())
+  trackingTokenHash  String
+  customerName       String
+  customerPhone      String
+  rawText            String
+  address            String
+  notes              String?
+  status             OrderStatus     @default(SUBMITTED)
+  items              OrderItem[]
+  deliveryFee        Decimal         @default(0) @db.Decimal(10, 2)
+  total              Decimal         @default(0) @db.Decimal(10, 2)
+  quoteExpiresAt     DateTime?
+  customerChangeNote String?
+  assignedDriverId   String?
+  assignedDriver     User?           @relation("AssignedDriver", fields: [assignedDriverId], references: [id], onDelete: SetNull)
+  collectionMethod   CollectionMethod?
+  collectedAmount    Decimal?        @db.Decimal(10, 2)
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+  events             OrderEvent[]
+
+  @@index([status, createdAt])
+  @@index([assignedDriverId, status])
+}
+
+model OrderItem {
+  id       String  @id @default(cuid())
+  orderId  String
+  order    Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  name     String
+  quantity String
+  unitPrice Decimal @db.Decimal(10, 2)
+  lineTotal Decimal @db.Decimal(10, 2)
+  sortOrder Int    @default(0)
+
+  @@index([orderId, sortOrder])
+}
+
+model OrderEvent {
+  id        String      @id @default(cuid())
+  orderId   String
+  order     Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status    OrderStatus
+  message   String?
+  createdAt DateTime    @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}

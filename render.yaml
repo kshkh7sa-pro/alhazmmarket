@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: grocery-orders
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run db:generate && npm run build
+    startCommand: npm run db:migrate && npm run db:seed && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: grocery-orders-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SEED_ADMIN_EMAIL
+        value: admin@example.com
+      - key: SEED_ADMIN_PASSWORD
+        generateValue: true
+      - key: SEED_DRIVER_EMAIL
+        value: driver@example.com
+      - key: SEED_DRIVER_PASSWORD
+        generateValue: true
+      - key: GITHUB_DEFAULT_BRANCH
+        value: main
+      - key: GITHUB_WORKFLOW_FILE
+        value: build-apks.yml
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: REPO_OWNER
+        sync: false
+      - key: REPO_NAME
+        sync: false
+databases:
+  - name: grocery-orders-db
+    plan: free
+    databaseName: grocery_orders
+    user: grocery_orders

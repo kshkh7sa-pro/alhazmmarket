@@ -1,0 +1,10 @@
+{
+  "appId": "com.example.grocery.driver",
+  "appName": "مندوب بقالة الحي",
+  "webDir": "www",
+  "server": {
+    "url": "https://example.com/driver",
+    "cleartext": false,
+    "allowNavigation": ["example.com"]
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "grocery-driver-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight Capacitor Android wrapper configured by the build-apks GitHub Actions workflow."
+}
