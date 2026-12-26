@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "./load-env";
 import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
@@ -28,7 +28,7 @@ if (!Number.isSafeInteger(jwtExpiresIn) || jwtExpiresIn < 1 || jwtExpiresIn > 31
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: process.env.NODE_ENV === "production" ? false : true }));
-app.use(express.json({ limit: "64kb" }));
+app.use(express.json({ limit: "3mb" }));
 app.use("/api", rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false }));
 
 type AuthenticatedRequest = Request & { user?: { id: string; role: Role; name: string } };
@@ -77,6 +77,8 @@ const orderSelect = {
   customerPhone: true,
   rawText: true,
   address: true,
+  latitude: true,
+  longitude: true,
   notes: true,
   status: true,
   items: { orderBy: { sortOrder: "asc" as const } },
@@ -90,7 +92,8 @@ const orderSelect = {
   collectedAmount: true,
   createdAt: true,
   updatedAt: true,
-  events: { orderBy: { createdAt: "asc" as const } }
+  events: { orderBy: { createdAt: "asc" as const } },
+  photos: { select: { id: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" as const } }
 };
 
 async function addEvent(orderId: string, status: OrderStatus, message?: string, tx: Prisma.TransactionClient = prisma) {
@@ -122,10 +125,41 @@ app.get("/api/health", route(async (_req, res) => {
 const createOrderSchema = z.object({
   customerName: z.string().trim().min(2).max(100),
   customerPhone: z.string().trim().min(5).max(40),
-  rawText: z.string().trim().min(2).max(5000),
-  address: z.string().trim().min(5).max(500),
-  notes: z.string().trim().max(1000).optional()
+  rawText: z.string().trim().max(5000).default(""),
+  address: z.string().trim().max(500).default(""),
+  latitude: z.number().finite().min(-90).max(90).optional(),
+  longitude: z.number().finite().min(-180).max(180).optional(),
+  notes: z.string().trim().max(1000).optional(),
+  photos: z.array(z.object({
+    caption: z.string().trim().max(160).default("صنف مرفق بالصورة"),
+    dataUrl: z.string().max(700_000).regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i)
+  })).max(3).default([])
+}).superRefine((input, ctx) => {
+  if (!input.rawText && input.photos.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["rawText"], message: "أدخل الطلب أو أرفق صورة منتج." });
+  }
+  if ((input.latitude === undefined) !== (input.longitude === undefined)) {
+    ctx.addIssue({ code: "custom", path: ["latitude"], message: "يجب إرسال إحداثيي الموقع معاً." });
+  }
+  if (!input.address && input.latitude === undefined) {
+    ctx.addIssue({ code: "custom", path: ["address"], message: "أدخل العنوان أو حدد الموقع على الخريطة." });
+  }
+  const totalBytes = input.photos.reduce((sum, photo) => sum + Buffer.byteLength(photo.dataUrl.split(",")[1], "base64"), 0);
+  if (totalBytes > 1_500_000) {
+    ctx.addIssue({ code: "custom", path: ["photos"], message: "الحجم الإجمالي للصور كبير جداً." });
+  }
 });
+
+function decodeImageData(dataUrl: string) {
+  const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(dataUrl);
+  if (!match) return null;
+  const bytes = Buffer.from(match[2], "base64");
+  const mimeType = `image/${match[1].toLowerCase()}`;
+  const valid = mimeType === "image/jpeg" ? bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+    : mimeType === "image/png" ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+  return valid ? { bytes, mimeType } : null;
+}
 
 app.get("/api/settings/public", route(async (_req, res) => {
   const rows = await prisma.setting.findMany({
@@ -140,13 +174,76 @@ app.get("/api/settings/public", route(async (_req, res) => {
   });
 }));
 
-app.post("/api/orders", route(async (req, res) => {
+const appTargetSchema = z.enum(["customer", "driver", "admin"]);
+app.get("/api/apps/manifest/:target", route(async (req, res) => {
+  const parsedTarget = appTargetSchema.safeParse(routeParam(req, "target"));
+  if (!parsedTarget.success) return res.status(404).json({ error: "تطبيق الويب غير موجود." });
+  const target = parsedTarget.data;
+  const keys = ["storeName", target === "customer" ? "customerAppName" : target === "driver" ? "driverAppName" : "storeName",
+    target === "customer" ? "customerAppIcon" : target === "driver" ? "driverAppIcon" : "logoUrl"];
+  const settings = await prisma.setting.findMany({ where: { key: { in: keys } } });
+  const values = Object.fromEntries(settings.map(({ key, value }) => [key, value]));
+  const appName = target === "admin"
+    ? `${values.storeName || "بقالة الحي"} - الإدارة`
+    : values[keys[1]] || (target === "customer" ? "بقالة الحي" : "مندوب بقالة الحي");
+  const icon = values[keys[2]] || "";
+  const image = icon.startsWith("data:image/") ? decodeImageData(icon) : null;
+  const defaultIcon = `/icons/${target}`;
+  const manifest = {
+    id: `/${target === "customer" ? "c" : target}`,
+    name: appName,
+    short_name: appName.slice(0, 20),
+    start_url: target === "customer" ? "/c" : `/${target}`,
+    scope: "/",
+    display: "standalone",
+    orientation: "portrait",
+    theme_color: target === "driver" ? "#24659a" : target === "admin" ? "#6752a2" : "#167c61",
+    background_color: "#f7f8f5",
+    icons: image
+      ? [192, 512].map((size) => ({ src: `/api/apps/icon/${target}`, sizes: `${size}x${size}`, type: image.mimeType, purpose: "any" }))
+      : [192, 512].map((size) => ({ src: `${defaultIcon}-${size}.png`, sizes: `${size}x${size}`, type: "image/png", purpose: "any" }))
+  };
+  res.setHeader("Cache-Control", "public, max-age=60");
+  res.json(manifest);
+}));
+
+app.get("/api/apps/icon/:target", route(async (req, res) => {
+  const parsedTarget = appTargetSchema.safeParse(routeParam(req, "target"));
+  if (!parsedTarget.success) return res.status(404).json({ error: "أيقونة التطبيق غير موجودة." });
+  const target = parsedTarget.data;
+  const key = target === "customer" ? "customerAppIcon" : target === "driver" ? "driverAppIcon" : "logoUrl";
+  const setting = await prisma.setting.findUnique({ where: { key } });
+  const image = setting?.value.startsWith("data:image/") ? decodeImageData(setting.value) : null;
+  if (!image) return res.redirect(302, `/icons/${target}-512.png`);
+  res.setHeader("Content-Type", image.mimeType);
+  res.setHeader("Cache-Control", "public, max-age=300");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(image.bytes);
+}));
+
+app.post("/api/orders", rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (_req, res) => res.status(429).json({ error: "تم تجاوز عدد الطلبات المسموح مؤقتاً. حاول بعد قليل." })
+}), route(async (req, res) => {
   const input = createOrderSchema.parse(req.body);
+  const photos = input.photos.map((photo) => ({ ...photo, image: decodeImageData(photo.dataUrl) }));
+  if (photos.some((photo) => !photo.image)) return res.status(400).json({ error: "إحدى الصور المرفقة ليست صورة صالحة." });
   const trackingToken = crypto.randomBytes(32).toString("base64url");
+  const { photos: _photos, ...orderInput } = input;
   const order = await prisma.order.create({
     data: {
-      ...input,
+      ...orderInput,
+      rawText: input.rawText || (photos.length ? "منتج/منتجات مرفقة بالصور" : ""),
+      address: input.address || "موقع محدد على الخريطة",
       trackingTokenHash: tokenDigest(trackingToken),
+      photos: { create: photos.map((photo) => ({
+        caption: photo.caption,
+        contentType: photo.image!.mimeType,
+        bytes: photo.image!.bytes
+      })) },
       events: { create: { status: "SUBMITTED", message: "تم استلام الطلب." } }
     },
     select: orderSelect
@@ -164,9 +261,11 @@ app.get("/api/orders/:id/track", route(async (req, res) => {
     where: { id: found.id },
     select: {
       id: true, customerName: true, rawText: true, address: true, notes: true,
+      latitude: true, longitude: true,
       status: true, items: true, deliveryFee: true, total: true, quoteExpiresAt: true,
       customerChangeNote: true, collectionMethod: true, collectedAmount: true,
       createdAt: true, updatedAt: true, events: { orderBy: { createdAt: "asc" } },
+      photos: { select: { id: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" } },
       assignedDriver: { select: { name: true } }
     }
   });
@@ -210,6 +309,24 @@ app.get("/api/orders", authenticate, route(async (req, res) => {
   const where = user.role === Role.DRIVER ? { assignedDriverId: user.id } : {};
   const orders = await prisma.order.findMany({ where, select: orderSelect, orderBy: { createdAt: "desc" }, take: 100 });
   res.json({ orders });
+}));
+
+app.get("/api/orders/:id/photos/:photoId", authenticate, allow(Role.ADMIN, Role.RECEIVER, Role.DRIVER), route(async (req, res) => {
+  const user = (req as AuthenticatedRequest).user!;
+  const photo = await prisma.orderPhoto.findFirst({
+    where: {
+      id: routeParam(req, "photoId"),
+      orderId: routeParam(req, "id"),
+      ...(user.role === Role.DRIVER ? { order: { assignedDriverId: user.id } } : {})
+    },
+    select: { bytes: true, contentType: true }
+  });
+  if (!photo) return res.status(404).json({ error: "الصورة غير متاحة لهذا الحساب." });
+  res.setHeader("Content-Type", photo.contentType);
+  res.setHeader("Content-Disposition", "inline");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(photo.bytes);
 }));
 
 const priceSchema = z.object({
@@ -346,12 +463,19 @@ const settingsSchema = z.object({
   currency: z.string().trim().min(1).max(12),
   deliveryFee: z.coerce.number().finite().min(0).max(1000000),
   quoteValidityHours: z.coerce.number().int().min(1).max(168),
-  logoUrl: z.string().trim().max(100100).optional()
+  logoUrl: z.string().trim().max(100100).optional(),
+  customerAppName: z.string().trim().min(2).max(50).optional(),
+  driverAppName: z.string().trim().min(2).max(50).optional(),
+  customerAppIcon: z.string().max(700_000).optional(),
+  driverAppIcon: z.string().max(700_000).optional()
 });
 app.put("/api/admin/settings", authenticate, allow(Role.ADMIN), route(async (req, res) => {
   const input = settingsSchema.parse(req.body);
   if (input.logoUrl && !/^https:\/\//i.test(input.logoUrl) && !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]{1,100000}$/i.test(input.logoUrl)) {
     return res.status(400).json({ error: "يجب أن يكون الشعار رابط HTTPS أو صورة Base64 صغيرة." });
+  }
+  for (const [key, value] of [["customerAppIcon", input.customerAppIcon], ["driverAppIcon", input.driverAppIcon]] as const) {
+    if (value && !decodeImageData(value)) return res.status(400).json({ error: `أيقونة ${key === "customerAppIcon" ? "العميل" : "المندوب"} غير صالحة.` });
   }
   const settings = await prisma.$transaction(Object.entries(input).map(([key, value]) =>
     prisma.setting.upsert({ where: { key }, create: { key, value: String(value ?? "") }, update: { value: String(value ?? "") } })
@@ -373,7 +497,9 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") return res.status(409).json({ error: "هذا البريد مستخدم بالفعل." });
   const status = typeof err === "object" && err !== null && "status" in err ? Number((err as { status: unknown }).status) : 500;
   if (status >= 500) console.error("API request failed", err);
-  res.status(status >= 400 && status < 600 ? status : 500).json({ error: status === 503 && err instanceof Error ? err.message : "حدث خطأ داخلي. حاول مرة أخرى." });
+  const message = err instanceof Error && status >= 400 && status < 500 ? err.message :
+    status === 503 && err instanceof Error ? err.message : "حدث خطأ داخلي. حاول مرة أخرى.";
+  res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
 });
 
 app.listen(port, () => console.log(`Grocery API listening on ${port}`));

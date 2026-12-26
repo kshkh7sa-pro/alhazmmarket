@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "../src/load-env";
 import bcrypt from "bcryptjs";
 import { PrismaClient, Role } from "@prisma/client";
 
@@ -37,7 +37,12 @@ async function main() {
     ["storeName", "بقالة الحي"],
     ["currency", "ر.س"],
     ["deliveryFee", "10"],
-    ["quoteValidityHours", "24"]
+    ["quoteValidityHours", "24"],
+    ["logoUrl", ""],
+    ["customerAppName", "بقالة الحي"],
+    ["driverAppName", "مندوب بقالة الحي"],
+    ["customerAppIcon", ""],
+    ["driverAppIcon", ""]
   ]) {
     await prisma.setting.upsert({ where: { key }, create: { key, value }, update: {} });
   }

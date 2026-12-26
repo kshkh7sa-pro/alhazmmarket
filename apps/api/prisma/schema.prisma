@@ -48,6 +48,8 @@ model Order {
   customerPhone      String
   rawText            String
   address            String
+  latitude           Float?
+  longitude          Float?
   notes              String?
   status             OrderStatus     @default(SUBMITTED)
   items              OrderItem[]
@@ -62,9 +64,22 @@ model Order {
   createdAt          DateTime        @default(now())
   updatedAt          DateTime        @updatedAt
   events             OrderEvent[]
+  photos             OrderPhoto[]
 
   @@index([status, createdAt])
   @@index([assignedDriverId, status])
+}
+
+model OrderPhoto {
+  id          String   @id @default(cuid())
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  caption     String
+  contentType String
+  bytes       Bytes
+  createdAt   DateTime @default(now())
+
+  @@index([orderId, createdAt])
 }
 
 model OrderItem {

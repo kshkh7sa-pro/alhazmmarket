@@ -1,0 +1,18 @@
+.topbar .install-app-button{padding:9px 11px;font-size:11px}
+.pwa-section{display:grid;grid-template-columns:.85fr 1.15fr;gap:16px;align-items:start}
+.pwa-intro{padding:25px;display:flex;flex-direction:column;align-items:flex-start;gap:12px}
+.pwa-icon{width:47px;height:47px;border-radius:14px;background:#eaf4ef;color:var(--green);display:grid;place-items:center}
+.pwa-intro h2{margin:-7px 0 0;font-size:20px}
+.pwa-intro>p{margin:0}
+.pwa-intro>small{color:#86938a;font-size:10px;line-height:1.7}
+.pwa-apps{display:grid;gap:12px}
+.pwa-app-card{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:13px;padding:16px}
+.pwa-app-icon{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:#e8f4ec;color:var(--green)}
+.pwa-app-icon.driver{background:#eaf2fa;color:#24659a}
+.pwa-app-icon.admin{background:#f2edfa;color:#8069a5}
+.pwa-app-card h3{margin:0 0 3px;font-size:14px}
+.pwa-app-card p{margin:0;font-size:10px}
+.pwa-app-card .button{font-size:10px;padding:9px}
+
+@media(max-width:850px){.pwa-section{grid-template-columns:1fr}}
+@media(max-width:600px){.topbar .install-app-button{padding:8px;font-size:0;gap:0}.topbar .install-app-button svg{width:18px;height:18px}.pwa-intro{padding:18px}.pwa-app-card{grid-template-columns:auto 1fr;gap:10px;padding:13px}.pwa-app-card>.button{grid-column:1/-1;width:100%}}
