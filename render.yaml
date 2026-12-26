@@ -23,16 +23,6 @@ services:
         value: driver@example.com
       - key: SEED_DRIVER_PASSWORD
         generateValue: true
-      - key: GITHUB_DEFAULT_BRANCH
-        value: main
-      - key: GITHUB_WORKFLOW_FILE
-        value: build-apks.yml
-      - key: GITHUB_TOKEN
-        sync: false
-      - key: REPO_OWNER
-        sync: false
-      - key: REPO_NAME
-        sync: false
 databases:
   - name: grocery-orders-db
     plan: free

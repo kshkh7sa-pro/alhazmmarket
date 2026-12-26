@@ -18,6 +18,10 @@ type Order = {
 };
 type StaffSession = { token: string; user: { id: string; name: string; email: string; role: Role } };
 type DraftItem = { name: string; quantity: string; unitPrice: string };
+type InstallPromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+};
 const statuses: Record<OrderStatus, string> = {
   SUBMITTED: "بانتظار التسعير", PRICED_PENDING_APPROVAL: "بانتظار موافقتك", APPROVED_PREPARING: "قيد التجهيز",
   OUT_FOR_DELIVERY: "في الطريق إليك", DELIVERED: "تم التوصيل", CANCELLED: "ملغي", REJECTED: "مرفوض"
@@ -65,12 +69,56 @@ function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
+  const appTarget = route.startsWith("/driver") ? "driver" : route.startsWith("/admin") ? "admin" : "customer";
 
   useEffect(() => {
     const changeRoute = () => setRoute(window.location.pathname);
     window.addEventListener("popstate", changeRoute);
     return () => window.removeEventListener("popstate", changeRoute);
   }, []);
+  useEffect(() => {
+    const manifest = document.getElementById("app-manifest") as HTMLLinkElement | null;
+    if (manifest) manifest.href = `/manifests/${appTarget}.webmanifest`;
+    const themeColor = document.querySelector('meta[name="theme-color"]');
+    themeColor?.setAttribute("content", appTarget === "driver" ? "#24659a" : appTarget === "admin" ? "#6752a2" : "#167c61");
+    document.title = appTarget === "driver" ? "مندوب بقالة الحي" : appTarget === "admin" ? "إدارة بقالة الحي" : "بقالة الحي | طلباتك على راحتك";
+  }, [appTarget]);
+  useEffect(() => {
+    const onInstallAvailable = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallPromptEvent);
+    };
+    const onInstalled = () => {
+      setInstallPrompt(null);
+      setNotice("تم تثبيت التطبيق على جهازك.");
+    };
+    window.addEventListener("beforeinstallprompt", onInstallAvailable);
+    window.addEventListener("appinstalled", onInstalled);
+    if ("serviceWorker" in navigator && import.meta.env.PROD) {
+      void navigator.serviceWorker.register("/sw.js").catch((error: unknown) => {
+        console.error("Could not register the app service worker.", error);
+      });
+    }
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onInstallAvailable);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
+  }, [setNotice]);
+  const installCurrentApp = async () => {
+    if (!installPrompt) {
+      setNotice("افتح قائمة Chrome ثم اختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».");
+      return;
+    }
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") setNotice("جارٍ تثبيت التطبيق على جهازك.");
+      setInstallPrompt(null);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "تعذر بدء تثبيت التطبيق.");
+    }
+  };
   const go = (to: string) => {
     window.history.pushState({}, "", to);
     setRoute(to);
@@ -99,9 +147,10 @@ function App() {
         </button>
         <button className="menu-toggle icon-button" onClick={() => setMenuOpen((open) => !open)} aria-label="القائمة"><Menu size={21} /></button>
         <nav className={menuOpen ? "nav-links open" : "nav-links"}>
-          <button onClick={() => go("/")}>اطلب الآن</button>
+          <button onClick={() => go("/c")}>اطلب الآن</button>
           <button onClick={() => go("/admin")}>الإدارة</button>
           <button onClick={() => go("/driver")}>المندوب</button>
+          <button className="install-nav" onClick={() => void installCurrentApp()}><Smartphone size={15} /> تثبيت التطبيق</button>
           {session && <button className="nav-logout" onClick={logout}>تسجيل الخروج</button>}
         </nav>
       </header>
@@ -110,7 +159,7 @@ function App() {
         {notice && <div className="toast success-toast" role="status"><Check size={17} />{notice}<button onClick={() => setNotice("")}>إغلاق</button></div>}
         {route.startsWith("/admin") ? (
           session && session.user.role !== "DRIVER"
-            ? <AdminPage session={session} setError={setError} setNotice={setNotice} logout={logout} />
+            ? <AdminPage session={session} setError={setError} setNotice={setNotice} logout={logout} installCurrentApp={installCurrentApp} />
             : <LoginPage heading="دخول الإدارة" onLogin={login} setError={setError} />
         ) : route.startsWith("/driver") ? (
           session?.user.role === "DRIVER"
@@ -271,18 +320,22 @@ function CustomerPage({ setError, setNotice }: { setError: (message: string) => 
   </div>;
 }
 
-function AdminPage({ session, setError, setNotice, logout }: { session: StaffSession; setError: (message: string) => void; setNotice: (message: string) => void; logout: () => void }) {
+function AdminPage({ session, setError, setNotice, logout, installCurrentApp }: {
+  session: StaffSession;
+  setError: (message: string) => void;
+  setNotice: (message: string) => void;
+  logout: () => void;
+  installCurrentApp: () => Promise<void>;
+}) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [drivers, setDrivers] = useState<Array<{ id: string; name: string; email: string; active: boolean }>>([]);
   const [settings, setSettings] = useState(initialSettings);
   const [selected, setSelected] = useState<string>("");
   const [drafts, setDrafts] = useState<DraftItem[]>([]);
   const [fee, setFee] = useState("10");
-  const [tab, setTab] = useState<"orders" | "drivers" | "settings" | "apk">("orders");
+  const [tab, setTab] = useState<"orders" | "drivers" | "settings" | "apps">("orders");
   const [loading, setLoading] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem("order-alert-sound") === "on");
-  const [apk, setApk] = useState({ target: "customer", app_name: "بقالة الحي", package_name: "com.example.grocery.customer", start_url: window.location.origin, theme_color: "#167c61" });
-  const [runs, setRuns] = useState<Array<{ id: number; status: string; conclusion: string | null; url: string; artifactName: string | null; artifactDownloadUrl: string | null; createdAt: string }>>([]);
   const [driverForm, setDriverForm] = useState({ name: "", email: "", password: "" });
   const [creating, setCreating] = useState(false);
 
@@ -367,41 +420,6 @@ function AdminPage({ session, setError, setNotice, logout }: { session: StaffSes
       setDriverForm({ name: "", email: "", password: "" }); setNotice("تمت إضافة المندوب."); await refresh(true);
     } catch (e) { setError(e instanceof Error ? e.message : "تعذرت إضافة المندوب."); } finally { setCreating(false); }
   };
-  const buildApk = async (event: FormEvent) => {
-    event.preventDefault();
-    try {
-      const result = await request<{ workflowUrl: string }>("/api/admin/apk/build", { method: "POST", body: JSON.stringify(apk) }, session.token);
-      setNotice("بدأ بناء APK على GitHub Actions."); window.open(result.workflowUrl, "_blank", "noopener,noreferrer"); await loadRuns();
-    } catch (e) { setError(e instanceof Error ? e.message : "تعذر بدء بناء APK."); }
-  };
-  const loadRuns = async () => {
-    try { const data = await request<{ runs: typeof runs }>("/api/admin/apk/status", {}, session.token); setRuns(data.runs); }
-    catch (e) { setError(e instanceof Error ? e.message : "تعذر جلب حالة البناء."); }
-  };
-  const downloadArtifact = async (run: typeof runs[number]) => {
-    if (!run.artifactDownloadUrl || !run.artifactName) return;
-    try {
-      const response = await fetch(`${API}${run.artifactDownloadUrl}`, { headers: { Authorization: `Bearer ${session.token}` } });
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        throw new Error(data.error || "تعذر تنزيل ملف APK.");
-      }
-      const objectUrl = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = `${run.artifactName.replace("-android-apk", "")}.apk`;
-      link.click();
-      URL.revokeObjectURL(objectUrl);
-    } catch (e) { setError(e instanceof Error ? e.message : "تعذر تنزيل ملف APK."); }
-  };
-  const downloadBundle = async () => {
-    try {
-      const response = await fetch(`${API}/api/admin/apk/config.zip`, { headers: { Authorization: `Bearer ${session.token}` } });
-      if (!response.ok) throw new Error("تعذر تنزيل حزمة الإعداد.");
-      const link = document.createElement("a"); link.href = URL.createObjectURL(await response.blob());
-      link.download = "mobile-wrappers-config.zip"; link.click(); URL.revokeObjectURL(link.href);
-    } catch (e) { setError(e instanceof Error ? e.message : "تعذر التنزيل."); }
-  };
   const updateDriverForm = (key: keyof typeof driverForm, value: string) => setDriverForm((form) => ({ ...form, [key]: value }));
 
   return <div className="admin-page">
@@ -409,8 +427,8 @@ function AdminPage({ session, setError, setNotice, logout }: { session: StaffSes
       <div className="title-actions"><button className="button secondary" onClick={() => void refresh(true)}><RefreshCw size={16} className={loading ? "spin" : ""} /> تحديث</button><button className="button quiet" onClick={logout}>خروج</button></div></div>
     <div className="stats-row"><StatCard icon={<ShoppingBasket />} value={orders.length} label="إجمالي الطلبات" color="green" /><StatCard icon={<Bell />} value={pendingCount} label="بانتظار التسعير" color="orange" /><StatCard icon={<Truck />} value={orders.filter((o) => o.status === "OUT_FOR_DELIVERY").length} label="في التوصيل" color="blue" /><StatCard icon={<CheckCircle2 />} value={orders.filter((o) => o.status === "DELIVERED").length} label="تم تسليمها" color="purple" /></div>
     <div className="admin-tabs" role="tablist">
-      {[["orders", "الطلبات", <ShoppingBasket size={16} />], ["drivers", "المناديب", <Truck size={16} />], ["settings", "الإعدادات", <Settings2 size={16} />], ["apk", "تصدير تطبيقات APK", <Smartphone size={16} />]].map(([key, title, icon]) =>
-        <button key={key as string} className={tab === key ? "active" : ""} onClick={() => { setTab(key as typeof tab); if (key === "apk") void loadRuns(); }}>{icon}{title}</button>)}
+      {[["orders", "الطلبات", <ShoppingBasket size={16} />], ["drivers", "المناديب", <Truck size={16} />], ["settings", "الإعدادات", <Settings2 size={16} />], ["apps", "تطبيقات الجوال", <Smartphone size={16} />]].map(([key, title, icon]) =>
+        <button key={key as string} className={tab === key ? "active" : ""} onClick={() => setTab(key as typeof tab)}>{icon}{title}</button>)}
     </div>
     {tab === "orders" && <div className="orders-layout">
       <section className="card inbox-card"><div className="card-head"><div><h2>صندوق الوارد</h2><small>{orders.length} طلب</small></div><button className="notification-btn" onClick={() => void toggleAlerts()}><Bell size={15} /> {soundEnabled ? "إيقاف الصوت" : "تفعيل التنبيهات"}</button></div>
@@ -465,24 +483,18 @@ function AdminPage({ session, setError, setNotice, logout }: { session: StaffSes
         <label className="full-width">رابط الشعار أو صورة Base64 صغيرة<input value={settings.logoUrl} onChange={(e) => setSettings({ ...settings, logoUrl: e.target.value })} placeholder="https://example.com/logo.png" dir="ltr" /></label></div>
       <button className="button primary"><Check size={16} /> حفظ الإعدادات</button>
     </form>}
-    {tab === "apk" && <div className="apk-layout"><section className="card apk-intro"><span className="apk-icon"><Smartphone size={25} /></span><span className="eyebrow">تطبيقك.. على جوالك</span><h2>تصدير تطبيقات APK</h2><p className="muted">ابنِ نسخة أندرويد خفيفة لعميلك أو لفريق التوصيل. يتم البناء على GitHub Actions دون تحميل بيئة Android على الخادم.</p>
-      <div className="apk-steps"><span><b>١</b> أدخل إعدادات التطبيق</span><span><b>٢</b> ابدأ البناء على GitHub</span><span><b>٣</b> نزّل APK من ملف البناء</span></div>
-      <button className="button secondary wide" onClick={() => void downloadBundle()}><ArrowDownLeft size={16} /> تنزيل حزمة الإعداد ZIP</button>
-      <small className="muted">تحتاج إلى إعداد GITHUB_TOKEN وREPO_OWNER وREPO_NAME في متغيرات البيئة.</small>
-    </section><div className="apk-right"><form className="card apk-form" onSubmit={(e) => void buildApk(e)}><h3>إعداد البناء</h3>
-      <label>نوع التطبيق<select value={apk.target} onChange={(e) => setApk({ ...apk, target: e.target.value, app_name: e.target.value === "customer" ? "بقالة الحي" : "مندوب بقالة الحي", package_name: e.target.value === "customer" ? "com.example.grocery.customer" : "com.example.grocery.driver" })}><option value="customer">تطبيق العميل</option><option value="driver">تطبيق المندوب</option></select></label>
-      <label>اسم التطبيق<input required maxLength={40} value={apk.app_name} onChange={(e) => setApk({ ...apk, app_name: e.target.value })} /></label>
-      <label>معرّف الحزمة<input required pattern="[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*){1,5}" value={apk.package_name} onChange={(e) => setApk({ ...apk, package_name: e.target.value })} dir="ltr" /></label>
-      <label>رابط البداية (HTTPS)<input required type="url" pattern="https://.*" value={apk.start_url} onChange={(e) => setApk({ ...apk, start_url: e.target.value })} dir="ltr" /></label>
-      <label>لون التطبيق<input required type="color" value={apk.theme_color} onChange={(e) => setApk({ ...apk, theme_color: e.target.value })} /></label>
-      <button className="button primary wide"><Smartphone size={16} /> بدء بناء APK</button></form>
-      <section className="card builds-card"><div className="card-head"><div><h3>حالة البناء</h3><small>آخر تشغيلات GitHub Actions</small></div><button className="icon-button" onClick={() => void loadRuns()} aria-label="تحديث حالة البناء"><RefreshCw size={16} /></button></div>
-        {runs.length === 0 ? <p className="muted empty-build">لا توجد عمليات بناء حديثة.</p> : runs.map((run) => <div className="build-row" key={run.id}><span className={`build-dot ${run.conclusion === "success" ? "build-ok" : run.status === "in_progress" ? "build-running" : ""}`} />
-          <div><b>#{run.id} · {run.conclusion || run.status}</b><small>{new Date(run.createdAt).toLocaleString("ar")}</small></div>
-          {run.artifactDownloadUrl && <button className="artifact-download" onClick={() => void downloadArtifact(run)}><ArrowDownLeft size={13} /> تنزيل APK</button>}
-          <a href={run.url} target="_blank" rel="noreferrer">التفاصيل <ArrowUpRight size={13} /></a></div>)}
-        <small className="muted build-hint">يحوّل الخادم GitHub Artifact إلى ملف APK مباشر للتنزيل.</small>
-      </section></div></div>}
+    {tab === "apps" && <div className="pwa-layout">
+      <section className="card pwa-intro"><span className="pwa-main-icon"><Smartphone size={27} /></span><span className="eyebrow">بدون APK أو أدوات بناء</span><h2>تطبيقات ويب خفيفة</h2>
+        <p className="muted">ثبّت كل واجهة كتطبيق مستقل من Chrome. التطبيق يفتح مباشرة على رابط العميل أو المندوب أو الإدارة ويستخدم الموقع نفسه، لذلك التحديثات تظهر فور نشر الموقع.</p>
+        <button className="button primary" onClick={() => void installCurrentApp()}><Smartphone size={16} /> تثبيت هذه الواجهة</button>
+        <div className="pwa-note"><b>طريقة التثبيت</b><span>على Android: افتح الرابط في Chrome واختر «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».</span><span>يتطلب التثبيت اتصال HTTPS. لا يتم إنشاء ملف APK؛ هذا تطبيق ويب مثبت وخفيف.</span></div>
+      </section>
+      <section className="pwa-app-list">
+        <PwaAppCard icon={<ShoppingBasket size={21} />} color="customer" title="تطبيق العميل" description="كتابة الطلب ومتابعة التسعير والتوصيل." href="/c" />
+        <PwaAppCard icon={<Truck size={21} />} color="driver" title="تطبيق المندوب" description="استلام الطلبات، الخرائط، وتأكيد التحصيل." href="/driver" />
+        <PwaAppCard icon={<Settings2 size={21} />} color="admin" title="تطبيق الإدارة" description="صندوق الطلبات والتسعير وإدارة المتجر." href="/admin" />
+      </section>
+    </div>}
   </div>;
 }
 
@@ -534,6 +546,14 @@ function StatCard({ icon, value, label, color }: { icon: ReactNode; value: numbe
 }
 function EmptyState({ title, body }: { title: string; body: string }) {
   return <div className="empty-state"><span className="empty-icon"><PackageCheck size={25} /></span><b>{title}</b><p>{body}</p></div>;
+}
+
+function PwaAppCard({ icon, color, title, description, href }: { icon: ReactNode; color: string; title: string; description: string; href: string }) {
+  return <article className="card pwa-app-card">
+    <span className={`pwa-app-icon ${color}`}>{icon}</span>
+    <div><h3>{title}</h3><p className="muted">{description}</p><code>{window.location.origin}{href}</code></div>
+    <a className="button secondary" href={href}>فتح الواجهة <ArrowUpRight size={15} /></a>
+  </article>;
 }
 
 export default App;

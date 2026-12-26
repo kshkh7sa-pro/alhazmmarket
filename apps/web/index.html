@@ -5,7 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#167c61" />
     <meta name="description" content="اطلب احتياجات بقالتك بسهولة وتابع تجهيزها وتوصيلها." />
+    <link id="app-manifest" rel="manifest" href="/manifests/customer.webmanifest" />
+    <link rel="icon" href="/icons/app-192.png" type="image/png" />
+    <link rel="apple-touch-icon" href="/icons/app-192.png" />
     <title>بقالة الحي | طلباتك على راحتك</title>
+    <script>
+      (() => {
+        const path = location.pathname;
+        const target = path.startsWith("/driver") ? "driver" : path.startsWith("/admin") ? "admin" : "customer";
+        document.getElementById("app-manifest").href = `/manifests/${target}.webmanifest`;
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

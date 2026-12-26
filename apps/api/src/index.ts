@@ -8,7 +8,6 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
-import { unzipSync, zipSync } from "fflate";
 import { z, ZodError } from "zod";
 import { Prisma, PrismaClient, Role, OrderStatus } from "@prisma/client";
 
@@ -358,126 +357,6 @@ app.put("/api/admin/settings", authenticate, allow(Role.ADMIN), route(async (req
     prisma.setting.upsert({ where: { key }, create: { key, value: String(value ?? "") }, update: { value: String(value ?? "") } })
   ));
   res.json({ settings: Object.fromEntries(settings.map(({ key, value }) => [key, value])) });
-}));
-
-const apkInputSchema = z.object({
-  target: z.enum(["customer", "driver"]),
-  app_name: z.string().trim().min(2).max(40),
-  package_name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*){1,5}$/),
-  start_url: z.string().url().refine((value) => value.startsWith("https://"), "يجب أن يبدأ الرابط بـ HTTPS."),
-  theme_color: z.string().regex(/^#[0-9a-fA-F]{6}$/)
-});
-function githubConfig() {
-  const { GITHUB_TOKEN, REPO_OWNER, REPO_NAME } = process.env;
-  if (!GITHUB_TOKEN || !REPO_OWNER || !REPO_NAME) {
-    throw Object.assign(new Error("أكمل GITHUB_TOKEN وREPO_OWNER وREPO_NAME في إعدادات الخدمة أولاً."), { status: 503 });
-  }
-  return { token: GITHUB_TOKEN, owner: REPO_OWNER, repo: REPO_NAME };
-}
-app.post("/api/admin/apk/build", authenticate, allow(Role.ADMIN), route(async (req, res) => {
-  const input = apkInputSchema.parse(req.body);
-  const { token, owner, repo } = githubConfig();
-  const workflow = process.env.GITHUB_WORKFLOW_FILE || "build-apks.yml";
-  const branch = process.env.GITHUB_DEFAULT_BRANCH || "main";
-  const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-    body: JSON.stringify({ ref: branch, inputs: input })
-  });
-  if (!response.ok) {
-    const message = await response.text();
-    console.error("GitHub Actions dispatch failed", response.status, message.slice(0, 1000));
-    return res.status(502).json({ error: "فشل إطلاق بناء APK. تحقق من صلاحيات الرمز واسم المستودع." });
-  }
-  res.status(202).json({ message: "تم إرسال طلب البناء إلى GitHub Actions.", workflowUrl: `https://github.com/${owner}/${repo}/actions/workflows/${workflow}` });
-}));
-app.get("/api/admin/apk/status", authenticate, allow(Role.ADMIN), route(async (_req, res) => {
-  const { token, owner, repo } = githubConfig();
-  const workflow = process.env.GITHUB_WORKFLOW_FILE || "build-apks.yml";
-  const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflow)}/runs?per_page=5`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
-  });
-  if (!response.ok) {
-    console.error("GitHub Actions status request failed", response.status);
-    return res.status(502).json({ error: "تعذر قراءة حالة بناء APK من GitHub." });
-  }
-  const data = await response.json() as { workflow_runs?: Array<{ id: number; status: string; conclusion: string | null; html_url: string; created_at: string }> };
-  const runs = [];
-  for (const run of data.workflow_runs || []) {
-    const artifactResponse = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${run.id}/artifacts`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
-    });
-    if (!artifactResponse.ok) {
-      console.error("GitHub Actions artifact status request failed", artifactResponse.status);
-      return res.status(502).json({ error: "تعذر قراءة ملفات APK من GitHub." });
-    }
-    const artifacts = await artifactResponse.json() as { artifacts?: Array<{ name: string; expired: boolean }> };
-    const artifact = (artifacts.artifacts || []).find((item) =>
-      ["customer-android-apk", "driver-android-apk"].includes(item.name) && !item.expired
-    );
-    runs.push({
-      id: run.id,
-      status: run.status,
-      conclusion: run.conclusion,
-      url: run.html_url,
-      artifactName: artifact?.name || null,
-      artifactDownloadUrl: artifact ? `/api/admin/apk/runs/${run.id}/artifact` : null,
-      createdAt: run.created_at
-    });
-  }
-  res.json({ runs });
-}));
-
-app.get("/api/admin/apk/runs/:runId/artifact", authenticate, allow(Role.ADMIN), route(async (req, res) => {
-  const runId = routeParam(req, "runId");
-  if (!/^\d+$/.test(runId) || !Number.isSafeInteger(Number(runId))) {
-    return res.status(400).json({ error: "معرّف تشغيل البناء غير صالح." });
-  }
-  const { token, owner, repo } = githubConfig();
-  const artifactsResponse = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${runId}/artifacts`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
-  });
-  if (!artifactsResponse.ok) {
-    console.error("GitHub artifact lookup failed", artifactsResponse.status);
-    return res.status(502).json({ error: "تعذر العثور على ملف APK في GitHub." });
-  }
-  const artifacts = await artifactsResponse.json() as { artifacts?: Array<{ id: number; name: string; expired: boolean }> };
-  const artifact = (artifacts.artifacts || []).find((item) =>
-    ["customer-android-apk", "driver-android-apk"].includes(item.name) && !item.expired
-  );
-  if (!artifact) return res.status(404).json({ error: "ملف APK غير موجود أو انتهت صلاحيته." });
-  const downloadResponse = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${artifact.id}/zip`, {
-    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" }
-  });
-  if (!downloadResponse.ok) {
-    console.error("GitHub artifact download failed", downloadResponse.status);
-    return res.status(502).json({ error: "تعذر تنزيل ملف APK من GitHub." });
-  }
-  const archive = Buffer.from(await downloadResponse.arrayBuffer());
-  const apkFiles = Object.entries(unzipSync(archive)).filter(([name, contents]) => name.endsWith(".apk") && contents.byteLength > 0);
-  if (apkFiles.length !== 1) return res.status(502).json({ error: "لم يتضمن Artifact ملف APK صالحاً." });
-  const [apkPath, apkContents] = apkFiles[0];
-  res.setHeader("Content-Type", "application/vnd.android.package-archive");
-  res.setHeader("Content-Disposition", `attachment; filename="${path.basename(apkPath)}"`);
-  res.send(Buffer.from(apkContents));
-}));
-
-app.get("/api/admin/apk/config.zip", authenticate, allow(Role.ADMIN), route(async (_req, res) => {
-  const bundleDir = path.resolve(__dirname, "../../../../mobile-wrappers");
-  if (!fs.existsSync(bundleDir)) return res.status(404).json({ error: "ملفات إعداد تطبيقات الجوال غير متاحة." });
-  const entries: Record<string, Uint8Array> = {};
-  const collectFiles = (directory: string, prefix: string) => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const fullPath = path.join(directory, entry.name);
-      const archivePath = `${prefix}/${entry.name}`;
-      if (entry.isDirectory()) collectFiles(fullPath, archivePath);
-      else if (entry.isFile()) entries[archivePath] = fs.readFileSync(fullPath);
-    }
-  };
-  collectFiles(bundleDir, "mobile-wrappers");
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", 'attachment; filename="mobile-wrappers-config.zip"');
-  res.send(zipSync(entries, { level: 6 }));
 }));
 
 const webDist = path.resolve(__dirname, "../../../web/dist");
