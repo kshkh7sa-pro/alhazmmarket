@@ -23,6 +23,12 @@ services:
         value: driver@example.com
       - key: SEED_DRIVER_PASSWORD
         generateValue: true
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
 databases:
   - name: grocery-orders-db
     plan: free

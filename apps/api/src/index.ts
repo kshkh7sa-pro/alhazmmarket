@@ -8,6 +8,7 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
+import webpush from "web-push";
 import { z, ZodError } from "zod";
 import { Prisma, PrismaClient, Role, OrderStatus } from "@prisma/client";
 
@@ -24,6 +25,11 @@ const jwtExpiresIn = Number(durationMatch[1]) * ({ s: 1, m: 60, h: 3600, d: 8640
 if (!Number.isSafeInteger(jwtExpiresIn) || jwtExpiresIn < 1 || jwtExpiresIn > 31_536_000) {
   throw new Error("JWT_EXPIRES_IN must be between 1 second and 365 days.");
 }
+const vapidPublicKey = process.env.VAPID_PUBLIC_KEY?.trim() || "";
+const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY?.trim() || "";
+const vapidSubject = process.env.VAPID_SUBJECT?.trim() || "";
+const pushConfigured = Boolean(vapidPublicKey && vapidPrivateKey && vapidSubject);
+if (pushConfigured) webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
 
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: false }));
@@ -39,13 +45,20 @@ const route = (handler: AsyncHandler) => (req: Request, res: Response, next: Nex
 function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
   if (!token) return res.status(401).json({ error: "يلزم تسجيل الدخول." });
+  let subject: string;
   try {
-    const payload = jwt.verify(token, jwtSecret!) as { sub: string; role: Role; name: string };
-    req.user = { id: payload.sub, role: payload.role, name: payload.name };
-    next();
+    const payload = jwt.verify(token, jwtSecret!) as { sub: string };
+    subject = payload.sub;
   } catch {
-    res.status(401).json({ error: "جلسة الدخول غير صالحة." });
+    return res.status(401).json({ error: "جلسة الدخول غير صالحة." });
   }
+  void prisma.user.findUnique({ where: { id: subject }, select: { id: true, role: true, name: true, active: true } })
+    .then((user) => {
+      if (!user || !user.active) return res.status(401).json({ error: "هذا الحساب غير نشط أو لم يعد موجوداً." });
+      req.user = { id: user.id, role: user.role, name: user.name };
+      next();
+    })
+    .catch(next);
 }
 
 function allow(...roles: Role[]) {
@@ -73,6 +86,7 @@ function isValidTrackingToken(received: string, storedHash: string) {
 
 const orderSelect = {
   id: true,
+  customerId: true,
   customerName: true,
   customerPhone: true,
   rawText: true,
@@ -100,6 +114,67 @@ async function addEvent(orderId: string, status: OrderStatus, message?: string, 
   await tx.orderEvent.create({ data: { orderId, status, message } });
 }
 
+type PushPayload = { title: string; body: string; url: string; tag: string };
+async function deliverPush(recipientType: "USER" | "CUSTOMER", recipientId: string, payload: PushPayload) {
+  if (!pushConfigured) return 0;
+  const subscriptions = await prisma.pushSubscription.findMany({
+    where: recipientType === "USER" ? { userId: recipientId } : { customerId: recipientId }
+  });
+  let delivered = 0;
+  await Promise.all(subscriptions.map(async (subscription) => {
+    try {
+      await webpush.sendNotification({
+        endpoint: subscription.endpoint,
+        keys: { p256dh: subscription.p256dh, auth: subscription.auth }
+      }, JSON.stringify(payload), { TTL: 60 * 60 * 24, urgency: "high" });
+      delivered += 1;
+    } catch (error) {
+      const statusCode = typeof error === "object" && error !== null && "statusCode" in error
+        ? Number((error as { statusCode: unknown }).statusCode) : 0;
+      if (statusCode === 404 || statusCode === 410) {
+        await prisma.pushSubscription.delete({ where: { id: subscription.id } });
+      } else {
+        console.error("Web Push delivery failed.", { recipientType, recipientId, statusCode });
+      }
+    }
+  }));
+  return delivered;
+}
+
+async function createNotification(recipientType: "USER" | "CUSTOMER", recipientId: string, title: string, body: string, url: string) {
+  const notification = await prisma.notification.create({
+    data: {
+      recipientType,
+      recipientId,
+      title,
+      body,
+      url,
+      ...(recipientType === "USER" ? { userId: recipientId } : { customerId: recipientId })
+    }
+  });
+  const pushSent = await deliverPush(recipientType, recipientId, { title, body, url, tag: notification.id });
+  return { notification, pushSent };
+}
+
+async function safeCreateNotification(recipientType: "USER" | "CUSTOMER", recipientId: string, title: string, body: string, url: string) {
+  try {
+    await createNotification(recipientType, recipientId, title, body, url);
+  } catch (error) {
+    console.error("Could not deliver application notification.", { recipientType, recipientId, error });
+  }
+}
+
+async function notifyStaff(roles: Role[], title: string, body: string, url: string) {
+  try {
+    const users = await prisma.user.findMany({ where: { role: { in: roles }, active: true }, select: { id: true } });
+    await Promise.all(users.map(({ id }) =>
+      safeCreateNotification("USER", id, title, body, url)
+    ));
+  } catch (error) {
+    console.error("Could not notify staff.", { roles, error });
+  }
+}
+
 const loginSchema = z.object({
   email: z.string().email().max(254),
   password: z.string().min(1).max(72).refine((value) => Buffer.byteLength(value, "utf8") <= 72, "كلمة المرور طويلة جداً.")
@@ -120,6 +195,59 @@ app.post("/api/auth/login", rateLimit({ windowMs: 15 * 60_000, limit: 10, standa
 app.get("/api/health", route(async (_req, res) => {
   await prisma.$queryRaw`SELECT 1`;
   res.json({ status: "ok" });
+}));
+
+app.get("/api/notifications/vapid-public-key", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  res.json({ publicKey: vapidPublicKey || null, configured: pushConfigured });
+});
+
+app.get("/api/notifications", authenticate, route(async (req, res) => {
+  const user = (req as AuthenticatedRequest).user!;
+  const notifications = await prisma.notification.findMany({
+    where: { recipientType: "USER", recipientId: user.id },
+    orderBy: { createdAt: "desc" },
+    take: 30
+  });
+  res.json({ notifications, unreadCount: notifications.filter((notification) => !notification.readAt).length });
+}));
+
+app.post("/api/notifications/:id/read", authenticate, route(async (req, res) => {
+  const user = (req as AuthenticatedRequest).user!;
+  const result = await prisma.notification.updateMany({
+    where: { id: routeParam(req, "id"), recipientType: "USER", recipientId: user.id, readAt: null },
+    data: { readAt: new Date() }
+  });
+  res.json({ read: result.count > 0 });
+}));
+
+const pushSubscriptionSchema = z.object({
+  endpoint: z.string().url().max(2048).refine((value) => {
+    const url = new URL(value);
+    return url.protocol === "https:" && [
+      "fcm.googleapis.com", "fcmregistrations.googleapis.com", "push.services.mozilla.com",
+      "push.apple.com", "notify.windows.com"
+    ].some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`));
+  }, "عنوان الإشعار يجب أن يكون من خدمة Web Push موثوقة."),
+  keys: z.object({ p256dh: z.string().min(20).max(256), auth: z.string().min(10).max(256) })
+});
+app.post("/api/push-subscriptions/staff", authenticate, route(async (req, res) => {
+  if (!pushConfigured) return res.status(503).json({ error: "إشعارات الخلفية غير مهيأة. أضف مفاتيح VAPID إلى إعدادات الخادم." });
+  const user = (req as AuthenticatedRequest).user!;
+  const subscription = pushSubscriptionSchema.parse(req.body);
+  await prisma.pushSubscription.upsert({
+    where: { endpoint: subscription.endpoint },
+    create: { endpoint: subscription.endpoint, p256dh: subscription.keys.p256dh, auth: subscription.keys.auth, userId: user.id },
+    update: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth, userId: user.id, customerId: null }
+  });
+  res.status(201).json({ subscribed: true });
+}));
+
+app.delete("/api/push-subscriptions/staff", authenticate, route(async (req, res) => {
+  const user = (req as AuthenticatedRequest).user!;
+  const endpoint = z.string().url().max(2048).parse(req.body.endpoint);
+  await prisma.pushSubscription.deleteMany({ where: { endpoint, userId: user.id } });
+  res.json({ unsubscribed: true });
 }));
 
 const createOrderSchema = z.object({
@@ -233,21 +361,42 @@ app.post("/api/orders", rateLimit({
   if (photos.some((photo) => !photo.image)) return res.status(400).json({ error: "إحدى الصور المرفقة ليست صورة صالحة." });
   const trackingToken = crypto.randomBytes(32).toString("base64url");
   const { photos: _photos, ...orderInput } = input;
-  const order = await prisma.order.create({
-    data: {
-      ...orderInput,
-      rawText: input.rawText || (photos.length ? "منتج/منتجات مرفقة بالصور" : ""),
-      address: input.address || "موقع محدد على الخريطة",
-      trackingTokenHash: tokenDigest(trackingToken),
-      photos: { create: photos.map((photo) => ({
-        caption: photo.caption,
-        contentType: photo.image!.mimeType,
-        bytes: photo.image!.bytes
-      })) },
-      events: { create: { status: "SUBMITTED", message: "تم استلام الطلب." } }
-    },
-    select: orderSelect
+  const order = await prisma.$transaction(async (tx) => {
+    const customer = await tx.customer.upsert({
+      where: { phone: input.customerPhone },
+      create: {
+        name: input.customerName,
+        phone: input.customerPhone,
+        address: input.address || "موقع محدد على الخريطة",
+        latitude: input.latitude,
+        longitude: input.longitude
+      },
+      update: {
+        name: input.customerName,
+        address: input.address || "موقع محدد على الخريطة",
+        latitude: input.latitude,
+        longitude: input.longitude
+      }
+    });
+    return tx.order.create({
+      data: {
+        ...orderInput,
+        customerId: customer.id,
+        rawText: input.rawText || (photos.length ? "منتج/منتجات مرفقة بالصور" : ""),
+        address: input.address || "موقع محدد على الخريطة",
+        trackingTokenHash: tokenDigest(trackingToken),
+        photos: { create: photos.map((photo) => ({
+          caption: photo.caption,
+          contentType: photo.image!.mimeType,
+          bytes: photo.image!.bytes
+        })) },
+        events: { create: { status: "SUBMITTED", message: "تم استلام الطلب." } }
+      },
+      select: orderSelect
+    });
   });
+  if (order.customerId) await safeCreateNotification("CUSTOMER", order.customerId, "تم استلام طلبك", "وصل طلبك إلى المتجر، وسيتم إشعارك عند تجهيز التسعير.", "/c");
+  await notifyStaff([Role.ADMIN, Role.RECEIVER], "طلب جديد بانتظار التسعير", `طلب جديد من ${order.customerName}. افتح صندوق الوارد لتسعيره.`, "/admin");
   res.status(201).json({ order, trackingToken });
 }));
 
@@ -270,6 +419,49 @@ app.get("/api/orders/:id/track", route(async (req, res) => {
     }
   });
   res.json({ order });
+}));
+
+app.get("/api/orders/:id/notifications", route(async (req, res) => {
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const order = await prisma.order.findUnique({ where: { id: routeParam(req, "id") }, select: { trackingTokenHash: true, customerId: true } });
+  if (!order || !order.customerId || !isValidTrackingToken(token, order.trackingTokenHash)) {
+    return res.status(404).json({ error: "تعذر العثور على إشعارات هذا العميل." });
+  }
+  const notifications = await prisma.notification.findMany({
+    where: { recipientType: "CUSTOMER", recipientId: order.customerId },
+    orderBy: { createdAt: "desc" },
+    take: 30
+  });
+  res.json({ notifications, unreadCount: notifications.filter((notification) => !notification.readAt).length });
+}));
+
+app.post("/api/orders/:id/notifications/:notificationId/read", route(async (req, res) => {
+  const token = req.headers["x-tracking-token"];
+  const order = await prisma.order.findUnique({ where: { id: routeParam(req, "id") }, select: { trackingTokenHash: true, customerId: true } });
+  if (!order || !order.customerId || typeof token !== "string" || !isValidTrackingToken(token, order.trackingTokenHash)) {
+    return res.status(404).json({ error: "تعذر العثور على إشعار العميل." });
+  }
+  const result = await prisma.notification.updateMany({
+    where: { id: routeParam(req, "notificationId"), recipientType: "CUSTOMER", recipientId: order.customerId, readAt: null },
+    data: { readAt: new Date() }
+  });
+  res.json({ read: result.count > 0 });
+}));
+
+app.post("/api/orders/:id/push-subscription", route(async (req, res) => {
+  if (!pushConfigured) return res.status(503).json({ error: "إشعارات الخلفية غير مهيأة حالياً." });
+  const token = req.headers["x-tracking-token"];
+  const order = await prisma.order.findUnique({ where: { id: routeParam(req, "id") }, select: { trackingTokenHash: true, customerId: true } });
+  if (!order || !order.customerId || typeof token !== "string" || !isValidTrackingToken(token, order.trackingTokenHash)) {
+    return res.status(404).json({ error: "تعذر تفعيل إشعارات هذا الطلب." });
+  }
+  const subscription = pushSubscriptionSchema.parse(req.body);
+  await prisma.pushSubscription.upsert({
+    where: { endpoint: subscription.endpoint },
+    create: { endpoint: subscription.endpoint, p256dh: subscription.keys.p256dh, auth: subscription.keys.auth, customerId: order.customerId },
+    update: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth, customerId: order.customerId, userId: null }
+  });
+  res.status(201).json({ subscribed: true });
 }));
 
 const customerActionSchema = z.object({
@@ -301,6 +493,7 @@ app.post("/api/orders/:id/customer-action", route(async (req, res) => {
     await addEvent(found.id, status, message, tx);
     return updated;
   });
+  await notifyStaff([Role.ADMIN, Role.RECEIVER], "تحديث من العميل", `${found.customerName} ${input.action === "approve" ? "وافق على التسعير" : input.action === "change" ? "طلب تعديل التسعير" : "ألغى الطلب"}.`, "/admin");
   res.json({ order });
 }));
 
@@ -309,6 +502,40 @@ app.get("/api/orders", authenticate, route(async (req, res) => {
   const where = user.role === Role.DRIVER ? { assignedDriverId: user.id } : {};
   const orders = await prisma.order.findMany({ where, select: orderSelect, orderBy: { createdAt: "desc" }, take: 100 });
   res.json({ orders });
+}));
+
+app.get("/api/admin/orders", authenticate, allow(Role.ADMIN, Role.RECEIVER), route(async (req, res) => {
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+  const status = typeof req.query.status === "string" ? req.query.status : "";
+  const page = Math.max(1, Number.parseInt(String(req.query.page || "1"), 10) || 1);
+  const pageSize = 50;
+  const where: Prisma.OrderWhereInput = {
+    ...(status && Object.values(OrderStatus).includes(status as OrderStatus) ? { status: status as OrderStatus } : {}),
+    ...(search ? {
+      OR: [
+        { customerName: { contains: search, mode: "insensitive" } },
+        { customerPhone: { contains: search } },
+        { rawText: { contains: search, mode: "insensitive" } },
+        { id: { contains: search, mode: "insensitive" } }
+      ]
+    } : {})
+  };
+  const [total, orders] = await prisma.$transaction([
+    prisma.order.count({ where }),
+    prisma.order.findMany({
+      where, select: orderSelect, orderBy: { createdAt: "desc" },
+      skip: (page - 1) * pageSize, take: pageSize
+    })
+  ]);
+  res.json({ orders, total, page, pages: Math.ceil(total / pageSize) });
+}));
+
+app.delete("/api/admin/orders/:id", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const id = routeParam(req, "id");
+  const order = await prisma.order.findUnique({ where: { id }, select: { id: true } });
+  if (!order) return res.status(404).json({ error: "الطلب غير موجود أو حُذف مسبقاً." });
+  await prisma.order.delete({ where: { id } });
+  res.json({ deleted: true });
 }));
 
 app.get("/api/orders/:id/photos/:photoId", authenticate, allow(Role.ADMIN, Role.RECEIVER, Role.DRIVER), route(async (req, res) => {
@@ -380,6 +607,7 @@ app.put("/api/orders/:id/price", authenticate, allow(Role.ADMIN, Role.RECEIVER),
     await addEvent(existing.id, "PRICED_PENDING_APPROVAL", "تم إرسال التسعير إلى العميل.", tx);
     return updated;
   });
+  if (order.customerId) await safeCreateNotification("CUSTOMER", order.customerId, "تسعير طلبك جاهز", "راجع أسعار الأصناف ورسوم التوصيل ثم اختر الموافقة أو طلب التعديل.", "/c");
   res.json({ order });
 }));
 
@@ -399,6 +627,8 @@ app.post("/api/orders/:id/assign", authenticate, allow(Role.ADMIN, Role.RECEIVER
     await addEvent(existing.id, "OUT_FOR_DELIVERY", `تم إسناد الطلب إلى ${driver.name}.`, tx);
     return updated;
   });
+  await safeCreateNotification("USER", driver.id, "طلب توصيل جديد", `تم إسناد طلب من ${order.customerName} إليك. افتح قائمة التوصيل للتفاصيل.`, "/driver");
+  if (order.customerId) await safeCreateNotification("CUSTOMER", order.customerId, "طلبك في الطريق", "تم تجهيز طلبك وإسناده إلى مندوب التوصيل.", "/c");
   res.json({ order });
 }));
 
@@ -412,6 +642,7 @@ app.post("/api/orders/:id/reject", authenticate, allow(Role.ADMIN, Role.RECEIVER
     await addEvent(existing.id, "REJECTED", "تعذر تنفيذ الطلب وتم رفضه.", tx);
     return updated;
   });
+  if (order.customerId) await safeCreateNotification("CUSTOMER", order.customerId, "تحديث على طلبك", "تعذر تنفيذ الطلب. تواصل مع المتجر إذا احتجت إلى مساعدة.", "/c");
   res.json({ order });
 }));
 
@@ -433,25 +664,147 @@ app.post("/api/orders/:id/deliver", authenticate, allow(Role.DRIVER), route(asyn
     await addEvent(existing.id, "DELIVERED", `تم التسليم والتحصيل ${input.collectedAmount} (${input.collectionMethod}).`, tx);
     return updated;
   });
+  if (existing.customerId) await safeCreateNotification("CUSTOMER", existing.customerId, "تم تسليم الطلب", "تم تأكيد التسليم والتحصيل. شكراً لطلبك!", "/c");
   res.json({ order });
 }));
 
 app.get("/api/admin/drivers", authenticate, allow(Role.ADMIN, Role.RECEIVER), route(async (_req, res) => {
-  const drivers = await prisma.user.findMany({ where: { role: Role.DRIVER }, select: { id: true, name: true, email: true, active: true }, orderBy: { name: "asc" } });
+  const drivers = await prisma.user.findMany({
+    where: { role: Role.DRIVER },
+    select: { id: true, name: true, email: true, phone: true, active: true, createdAt: true },
+    orderBy: { name: "asc" }
+  });
   res.json({ drivers });
 }));
 const driverSchema = z.object({
   name: z.string().trim().min(2).max(100),
   email: z.string().email().max(254),
+  phone: z.string().trim().max(40).optional().default(""),
   password: z.string().min(12).max(72).refine((value) => Buffer.byteLength(value, "utf8") <= 72, "كلمة المرور طويلة جداً.")
 });
 app.post("/api/admin/drivers", authenticate, allow(Role.ADMIN), route(async (req, res) => {
   const input = driverSchema.parse(req.body);
   const driver = await prisma.user.create({
     data: { ...input, email: input.email.toLowerCase(), passwordHash: await bcrypt.hash(input.password, 12), role: Role.DRIVER },
-    select: { id: true, name: true, email: true, active: true }
+    select: { id: true, name: true, email: true, phone: true, active: true, createdAt: true }
   });
   res.status(201).json({ driver });
+}));
+
+const updateDriverSchema = z.object({
+  name: z.string().trim().min(2).max(100).optional(),
+  email: z.string().email().max(254).optional(),
+  phone: z.string().trim().max(40).optional(),
+  active: z.boolean().optional(),
+  password: z.string().min(12).max(72).refine((value) => Buffer.byteLength(value, "utf8") <= 72, "كلمة المرور طويلة جداً.").optional()
+}).refine((value) => Object.keys(value).length > 0, "أدخل تعديلاً واحداً على الأقل.");
+app.put("/api/admin/drivers/:id", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const input = updateDriverSchema.parse(req.body);
+  const id = routeParam(req, "id");
+  const exists = await prisma.user.findFirst({ where: { id, role: Role.DRIVER } });
+  if (!exists) return res.status(404).json({ error: "حساب المندوب غير موجود." });
+  const { password, ...details } = input;
+  const driver = await prisma.user.update({
+    where: { id },
+    data: {
+      ...details,
+      ...(details.email ? { email: details.email.toLowerCase() } : {}),
+      ...(password ? { passwordHash: await bcrypt.hash(password, 12) } : {})
+    },
+    select: { id: true, name: true, email: true, phone: true, active: true, createdAt: true }
+  });
+  res.json({ driver });
+}));
+
+app.delete("/api/admin/drivers/:id", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const id = routeParam(req, "id");
+  const driver = await prisma.user.findFirst({ where: { id, role: Role.DRIVER } });
+  if (!driver) return res.status(404).json({ error: "حساب المندوب غير موجود." });
+  const activeOrders = await prisma.order.count({ where: { assignedDriverId: id, status: "OUT_FOR_DELIVERY" } });
+  if (activeOrders) return res.status(409).json({ error: "لا يمكن حذف المندوب ولديه طلبات قيد التوصيل. أعد إسنادها أولاً." });
+  await prisma.user.delete({ where: { id } });
+  res.json({ deleted: true });
+}));
+
+app.get("/api/admin/customers", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
+  const page = Math.max(1, Number.parseInt(String(req.query.page || "1"), 10) || 1);
+  const where: Prisma.CustomerWhereInput = search ? {
+      OR: [
+        { name: { contains: search, mode: "insensitive" } },
+        { phone: { contains: search } },
+        { address: { contains: search, mode: "insensitive" } }
+      ]
+    } : {};
+  const [total, customers] = await prisma.$transaction([
+    prisma.customer.count({ where }),
+    prisma.customer.findMany({
+      where,
+      select: {
+        id: true, name: true, phone: true, address: true, latitude: true, longitude: true,
+        createdAt: true, updatedAt: true, _count: { select: { orders: true } }
+      },
+      orderBy: { updatedAt: "desc" },
+      skip: (page - 1) * 50,
+      take: 50
+    })
+  ]);
+  res.json({
+    customers: customers.map(({ _count, ...customer }) => ({ ...customer, orderCount: _count.orders })),
+    total, page, pages: Math.ceil(total / 50)
+  });
+}));
+
+const customerAdminSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  phone: z.string().trim().min(5).max(40),
+  address: z.string().trim().max(500).default(""),
+  latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  longitude: z.number().finite().min(-180).max(180).nullable().optional()
+}).superRefine((value, ctx) => {
+  if ((value.latitude == null) !== (value.longitude == null)) {
+    ctx.addIssue({ code: "custom", path: ["latitude"], message: "أرسل إحداثيي الموقع معاً أو اتركهما فارغين." });
+  }
+});
+app.post("/api/admin/customers", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const input = customerAdminSchema.parse(req.body);
+  const customer = await prisma.customer.create({ data: input });
+  res.status(201).json({ customer });
+}));
+app.put("/api/admin/customers/:id", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const input = customerAdminSchema.parse(req.body);
+  const id = routeParam(req, "id");
+  const exists = await prisma.customer.findUnique({ where: { id }, select: { id: true } });
+  if (!exists) return res.status(404).json({ error: "حساب العميل غير موجود." });
+  const customer = await prisma.customer.update({ where: { id }, data: input });
+  res.json({ customer });
+}));
+
+app.delete("/api/admin/customers/:id", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const id = routeParam(req, "id");
+  const exists = await prisma.customer.findUnique({ where: { id }, select: { id: true } });
+  if (!exists) return res.status(404).json({ error: "حساب العميل غير موجود." });
+  await prisma.customer.delete({ where: { id } });
+  res.json({ deleted: true });
+}));
+
+const manualNotificationSchema = z.object({
+  recipientType: z.enum(["USER", "CUSTOMER"]),
+  recipientId: z.string().min(1),
+  title: z.string().trim().min(2).max(100),
+  body: z.string().trim().min(2).max(500)
+});
+app.post("/api/admin/notifications", authenticate, allow(Role.ADMIN), route(async (req, res) => {
+  const input = manualNotificationSchema.parse(req.body);
+  if (input.recipientType === "USER") {
+    const user = await prisma.user.findFirst({ where: { id: input.recipientId, role: Role.DRIVER, active: true }, select: { id: true } });
+    if (!user) return res.status(404).json({ error: "حساب المندوب غير موجود أو غير نشط." });
+  } else {
+    const customer = await prisma.customer.findUnique({ where: { id: input.recipientId }, select: { id: true } });
+    if (!customer) return res.status(404).json({ error: "حساب العميل غير موجود." });
+  }
+  const result = await createNotification(input.recipientType, input.recipientId, input.title, input.body, input.recipientType === "USER" ? "/driver" : "/c");
+  res.status(201).json({ ...result, pushConfigured });
 }));
 
 app.get("/api/admin/settings", authenticate, allow(Role.ADMIN, Role.RECEIVER), route(async (_req, res) => {
@@ -494,7 +847,7 @@ if (process.env.NODE_ENV === "production" && fs.existsSync(webDist)) {
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ZodError) return res.status(400).json({ error: "البيانات المدخلة غير صالحة.", details: err.flatten() });
-  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") return res.status(409).json({ error: "هذا البريد مستخدم بالفعل." });
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") return res.status(409).json({ error: "البريد الإلكتروني أو رقم الجوال مستخدم بالفعل." });
   const status = typeof err === "object" && err !== null && "status" in err ? Number((err as { status: unknown }).status) : 500;
   if (status >= 500) console.error("API request failed", err);
   const message = err instanceof Error && status >= 400 && status < 500 ? err.message :

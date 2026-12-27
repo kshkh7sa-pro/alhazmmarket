@@ -1,8 +1,8 @@
-import { ChangeEvent, FormEvent, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeft, ArrowLeft, ArrowUpRight, Bell, Check, CheckCircle2, Clock3,
-  ImagePlus, MapPin, Menu, PackageCheck, Plus, RefreshCw, Send, Settings2, ShoppingBasket, Smartphone,
-  Truck, UserRound, X
+  ImagePlus, MapPin, Menu, PackageCheck, Plus, RefreshCw, Search, Send, Settings2, ShoppingBasket, Smartphone,
+  Truck, UserRound, X, Pencil, Trash2
 } from "lucide-react";
 import L from "leaflet";
 import { MapContainer, Marker, TileLayer, useMap, useMapEvents } from "react-leaflet";
@@ -26,6 +26,10 @@ type CustomerProfile = { customerName: string; customerPhone: string; address: s
 type PhotoAttachment = { caption: string; dataUrl: string };
 type AppSettings = { storeName: string; currency: string; deliveryFee: string; quoteValidityHours: string; logoUrl: string; customerAppName: string; driverAppName: string; customerAppIcon: string; driverAppIcon: string };
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: "accepted" | "dismissed" }> };
+type AppNotification = { id: string; title: string; body: string; url: string; readAt: string | null; createdAt: string };
+type PushSubscriptionResponse = { publicKey: string | null; configured: boolean };
+type CustomerAccount = { id: string; name: string; phone: string; address: string; latitude: number | null; longitude: number | null; orderCount: number; updatedAt: string };
+type DriverAccount = { id: string; name: string; email: string; phone: string | null; active: boolean; createdAt: string };
 const statuses: Record<OrderStatus, string> = {
   SUBMITTED: "بانتظار التسعير", PRICED_PENDING_APPROVAL: "بانتظار موافقتك", APPROVED_PREPARING: "قيد التجهيز",
   OUT_FOR_DELIVERY: "في الطريق إليك", DELIVERED: "تم التوصيل", CANCELLED: "ملغي", REJECTED: "مرفوض"
@@ -88,21 +92,47 @@ async function resizeImage(file: File, maxDimension = 1200, maxBytes = 500_000):
 function playOrderAlert() {
   try {
     const audio = new AudioContext();
-    const oscillator = audio.createOscillator();
-    const gain = audio.createGain();
-    oscillator.type = "sine";
-    oscillator.frequency.value = 880;
-    gain.gain.setValueAtTime(0.0001, audio.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.18, audio.currentTime + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + 0.35);
-    oscillator.connect(gain);
-    gain.connect(audio.destination);
-    oscillator.start();
-    oscillator.stop(audio.currentTime + 0.36);
-    oscillator.onended = () => void audio.close();
+    [987.77, 1174.66, 987.77].forEach((frequency, index) => {
+      const start = audio.currentTime + index * 0.32;
+      const oscillator = audio.createOscillator();
+      const gain = audio.createGain();
+      oscillator.type = "triangle";
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.35, start + 0.025);
+      gain.gain.setValueAtTime(0.35, start + 0.16);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.25);
+      oscillator.connect(gain);
+      gain.connect(audio.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.26);
+      if (index === 2) oscillator.onended = () => void audio.close();
+    });
   } catch (error) {
     console.error("Could not play new-order alert.", error);
   }
+}
+
+function decodeApplicationServerKey(key: string) {
+  const padded = `${key}${"=".repeat((4 - key.length % 4) % 4)}`;
+  const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+async function subscribeToPush(url: string, token: string, tracking?: { id: string; token: string }) {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    throw new Error("هذا المتصفح لا يدعم إشعارات الخلفية.");
+  }
+  const { publicKey, configured } = await request<PushSubscriptionResponse>("/api/notifications/vapid-public-key");
+  if (!configured || !publicKey) throw new Error("إشعارات الخلفية غير مهيأة على الخادم. اطلب من المدير إضافة مفاتيح VAPID.");
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") throw new Error("لم تسمح بإشعارات التطبيق. فعّلها من إعدادات المتصفح.");
+  const registration = await navigator.serviceWorker.ready;
+  const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeApplicationServerKey(publicKey) });
+  const endpoint = tracking ? `/api/orders/${tracking.id}/push-subscription` : url;
+  const subscriptionHeaders: Record<string, string> = {};
+  if (tracking) subscriptionHeaders["X-Tracking-Token"] = tracking.token;
+  await request(endpoint, { method: "POST", headers: subscriptionHeaders, body: JSON.stringify(subscription.toJSON()) }, tracking ? undefined : token);
 }
 
 function App() {
@@ -306,6 +336,116 @@ function ProfileDialog({ required, form, setForm, location, setLocation, onSave,
   </div>;
 }
 
+function NotificationsCenter({ sessionToken, tracking, setError, setNotice }: {
+  sessionToken?: string;
+  tracking?: { id: string; token: string } | null;
+  setError: (message: string) => void;
+  setNotice: (message: string) => void;
+}) {
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [open, setOpen] = useState(false);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const seenNotificationIds = useRef<Set<string> | null>(null);
+  const identity = sessionToken ? `staff:${sessionToken}` : tracking ? `customer:${tracking.id}:${tracking.token}` : "";
+  const loadNotifications = useCallback(async () => {
+    if (!identity) { setNotifications([]); return; }
+    const url = sessionToken
+      ? "/api/notifications"
+      : `/api/orders/${tracking!.id}/notifications?token=${encodeURIComponent(tracking!.token)}`;
+    const data = await request<{ notifications: AppNotification[] }>(url, {}, sessionToken);
+    setNotifications(data.notifications);
+  }, [identity, sessionToken, tracking?.id, tracking?.token]);
+
+  useEffect(() => {
+    if (!identity) return;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const url = sessionToken
+          ? "/api/notifications"
+          : `/api/orders/${tracking!.id}/notifications?token=${encodeURIComponent(tracking!.token)}`;
+        const data = await request<{ notifications: AppNotification[] }>(url, {}, sessionToken);
+        if (!active) return;
+        const previous = seenNotificationIds.current;
+        const unseen = previous ? data.notifications.filter((notification) => !previous.has(notification.id)) : [];
+        seenNotificationIds.current = new Set(data.notifications.map((notification) => notification.id));
+        if (unseen.length && document.visibilityState === "visible") {
+          playOrderAlert();
+          if ("Notification" in window && Notification.permission === "granted" && "serviceWorker" in navigator) {
+            const registration = await navigator.serviceWorker.ready;
+            await Promise.all(unseen.map((notification) => registration.showNotification(notification.title, {
+              body: notification.body,
+              icon: "/icons/admin-192.png",
+              tag: notification.id,
+              requireInteraction: true,
+              data: { url: notification.url }
+            })));
+          }
+        }
+        setNotifications(data.notifications);
+      } catch (error) {
+        if (active) setError(error instanceof Error ? error.message : "تعذر تحميل الإشعارات.");
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 20_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [identity, sessionToken, tracking?.id, tracking?.token, setError]);
+
+  useEffect(() => {
+    if (!identity || !("serviceWorker" in navigator)) return;
+    let active = true;
+    void navigator.serviceWorker.ready.then(async (registration) => {
+      const subscription = await registration.pushManager.getSubscription();
+      if (active) setPushEnabled(Boolean(subscription));
+    }).catch((error: unknown) => {
+      console.error("Could not inspect notification subscription.", error);
+    });
+    return () => { active = false; };
+  }, [identity]);
+
+  const enablePush = async () => {
+    try {
+      playOrderAlert();
+      await subscribeToPush("/api/push-subscriptions/staff", sessionToken || "", tracking || undefined);
+      setPushEnabled(true);
+      setNotice("تم تفعيل الإشعارات. ستصلك حتى عند إغلاق التطبيق، حسب إعدادات جهازك.");
+      await loadNotifications();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "تعذر تفعيل الإشعارات.");
+    }
+  };
+  const markRead = async (notification: AppNotification) => {
+    if (notification.readAt || !identity) return;
+    try {
+      const url = sessionToken
+        ? `/api/notifications/${notification.id}/read`
+        : `/api/orders/${tracking!.id}/notifications/${notification.id}/read`;
+      await request(url, {
+        method: "POST",
+        headers: tracking && !sessionToken ? { "X-Tracking-Token": tracking.token } : {}
+      }, sessionToken);
+      setNotifications((current) => current.map((item) => item.id === notification.id ? { ...item, readAt: new Date().toISOString() } : item));
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر تحديث الإشعار."); }
+  };
+  if (!identity) return null;
+  const unreadCount = notifications.filter((notification) => !notification.readAt).length;
+  return <div className="notification-center">
+    <button className="button secondary notification-toggle" aria-label="الإشعارات" onClick={() => setOpen((value) => !value)}>
+      <Bell size={16} /> الإشعارات{unreadCount > 0 && <span className="notification-count">{unreadCount.toLocaleString("ar")}</span>}
+    </button>
+    {open && <section className="card notification-popover">
+      <div className="notification-popover-head"><b>الإشعارات</b><button type="button" className="quiet-button" onClick={() => void enablePush()}>{pushEnabled ? "تحديث الاشتراك" : "تفعيل إشعارات الخلفية"}</button></div>
+      {notifications.length ? notifications.map((notification) => <button key={notification.id} className={`notification-item ${notification.readAt ? "" : "unread"}`} onClick={() => { void (async () => { await markRead(notification); window.location.assign(notification.url); })(); }}>
+        <b>{notification.title}</b><span>{notification.body}</span><time>{new Date(notification.createdAt).toLocaleString("ar")}</time>
+      </button>) : <p className="notification-empty">لا توجد إشعارات حتى الآن.</p>}
+      <small className="notification-help">{pushEnabled ? "إشعارات الخلفية مفعلة لهذا الجهاز." : "اسمح بالإشعارات لتصل حتى عند إغلاق التطبيق."}</small>
+    </section>}
+  </div>;
+}
+
 function OrderPhotoGallery({ orderId, photos, token, setError }: {
   orderId: string;
   photos: NonNullable<Order["photos"]>;
@@ -470,6 +610,7 @@ function CustomerPage({ setError, setNotice }: { setError: (message: string) => 
       </section>
       <section className="card track-card">
         <div className="track-header"><div className="section-heading"><span className="step-number pale">٢</span><div><h2>تابع طلبك</h2><p className="muted">تحديث تلقائي مع إمكانية التحديث اليدوي.</p></div></div>
+          {tracking && <NotificationsCenter tracking={tracking} setError={setError} setNotice={setNotice} />}
           {tracking && <button className="icon-button refresh-btn" onClick={() => void refresh(true)} title="تحديث الآن"><RefreshCw size={17} className={refreshing ? "spin" : ""} /></button>}
         </div>
         {trackingError && <p className="poll-warning" role="status">{trackingError}</p>}
@@ -515,16 +656,14 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
   onInstall: () => Promise<void>;
 }) {
   const [orders, setOrders] = useState<Order[]>([]);
-  const [drivers, setDrivers] = useState<Array<{ id: string; name: string; email: string; active: boolean }>>([]);
+  const [drivers, setDrivers] = useState<DriverAccount[]>([]);
   const [settings, setSettings] = useState(initialSettings);
   const [selected, setSelected] = useState<string>("");
   const [drafts, setDrafts] = useState<DraftItem[]>([]);
   const [fee, setFee] = useState("10");
-  const [tab, setTab] = useState<"orders" | "drivers" | "settings" | "apps">("orders");
+  const [tab, setTab] = useState<"orders" | "history" | "drivers" | "customers" | "settings" | "apps">("orders");
   const [loading, setLoading] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem("order-alert-sound") === "on");
-  const [driverForm, setDriverForm] = useState({ name: "", email: "", password: "" });
-  const [creating, setCreating] = useState(false);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -554,15 +693,11 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
   useEffect(() => {
     const prior = Number(sessionStorage.getItem("pending-count") || 0);
     if (pendingCount > prior) {
-      if ("Notification" in window && Notification.permission === "granted") {
-        new Notification("طلب بقالة جديد", { body: `لديك ${pendingCount} طلبات بانتظار التسعير.` });
-      }
       if (soundEnabled) playOrderAlert();
     }
     sessionStorage.setItem("pending-count", String(pendingCount));
   }, [pendingCount, soundEnabled]);
   const toggleAlerts = async () => {
-    if ("Notification" in window && Notification.permission === "default") await Notification.requestPermission();
     const enabled = !soundEnabled;
     localStorage.setItem("order-alert-sound", enabled ? "on" : "off");
     setSoundEnabled(enabled);
@@ -609,24 +744,20 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
       setNotice("تم حفظ الإعدادات.");
     } catch (e) { setError(e instanceof Error ? e.message : "تعذر حفظ الإعدادات."); }
   };
-  const createDriver = async (event: FormEvent) => {
-    event.preventDefault(); setCreating(true);
-    try {
-      await request("/api/admin/drivers", { method: "POST", body: JSON.stringify(driverForm) }, session.token);
-      setDriverForm({ name: "", email: "", password: "" }); setNotice("تمت إضافة المندوب."); await refresh(true);
-    } catch (e) { setError(e instanceof Error ? e.message : "تعذرت إضافة المندوب."); } finally { setCreating(false); }
-  };
-  const updateDriverForm = (key: keyof typeof driverForm, value: string) => setDriverForm((form) => ({ ...form, [key]: value }));
   const adminTabs: Array<[typeof tab, string, ReactNode]> = [
     ["orders", "الطلبات", <ShoppingBasket size={16} />],
-    ["drivers", "المناديب", <Truck size={16} />],
+    ["history", "سجل الطلبات", <Clock3 size={16} />],
+    ["drivers", "حسابات المندوبين", <Truck size={16} />],
     ["settings", "الإعدادات", <Settings2 size={16} />]
   ];
-  if (session.user.role === "ADMIN") adminTabs.push(["apps", "تطبيقات الويب", <Smartphone size={16} />]);
+  if (session.user.role === "ADMIN") {
+    adminTabs.push(["customers", "حسابات العملاء", <UserRound size={16} />]);
+    adminTabs.push(["apps", "تطبيقات الويب", <Smartphone size={16} />]);
+  }
 
   return <div className="admin-page">
     <div className="page-title-row"><div><span className="eyebrow">مساحة العمل</span><h1>صباح الخير، {session.user.name}</h1><p className="muted">إدارة الطلبات والتوصيل من مكان واحد.</p></div>
-      <div className="title-actions"><button className="button secondary" onClick={() => void refresh(true)}><RefreshCw size={16} className={loading ? "spin" : ""} /> تحديث</button><button className="button quiet" onClick={logout}>خروج</button></div></div>
+      <div className="title-actions"><NotificationsCenter sessionToken={session.token} setError={setError} setNotice={setNotice} /><button className="button secondary" onClick={() => void refresh(true)}><RefreshCw size={16} className={loading ? "spin" : ""} /> تحديث</button><button className="button quiet" onClick={logout}>خروج</button></div></div>
     <div className="stats-row"><StatCard icon={<ShoppingBasket />} value={orders.length} label="إجمالي الطلبات" color="green" /><StatCard icon={<Bell />} value={pendingCount} label="بانتظار التسعير" color="orange" /><StatCard icon={<Truck />} value={orders.filter((o) => o.status === "OUT_FOR_DELIVERY").length} label="في التوصيل" color="blue" /><StatCard icon={<CheckCircle2 />} value={orders.filter((o) => o.status === "DELIVERED").length} label="تم تسليمها" color="purple" /></div>
     <div className="admin-tabs" role="tablist">
       {adminTabs.map(([key, title, icon]) =>
@@ -667,17 +798,9 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
         </>}
       </section>
     </div>}
-    {tab === "drivers" && <div className="settings-layout">
-      <section className="card settings-card"><div className="section-heading"><span className="step-number pale"><Truck size={18} /></span><div><h2>فريق التوصيل</h2><p className="muted">إدارة حسابات المندوبين.</p></div></div>
-        {drivers.length ? drivers.map((driver) => <div className="driver-row" key={driver.id}><span className="avatar"><UserRound size={17} /></span><div><b>{driver.name}</b><small>{driver.email}</small></div><span className={`availability ${driver.active ? "available" : ""}`}>{driver.active ? "نشط" : "متوقف"}</span></div>) : <EmptyState title="لا يوجد مندوبون" body="أضف أول مندوب من النموذج." />}
-      </section>
-      <form className="card settings-card" onSubmit={(e) => void createDriver(e)}><h2>إضافة مندوب</h2><p className="muted">أنشئ بيانات دخول آمنة للمندوب.</p>
-        <label>الاسم<input required minLength={2} value={driverForm.name} onChange={(e) => updateDriverForm("name", e.target.value)} /></label>
-        <label>البريد الإلكتروني<input type="email" required value={driverForm.email} onChange={(e) => updateDriverForm("email", e.target.value)} dir="ltr" /></label>
-        <label>كلمة المرور المؤقتة<input type="password" required minLength={12} maxLength={72} value={driverForm.password} onChange={(e) => updateDriverForm("password", e.target.value)} dir="ltr" /></label>
-        <button className="button primary" disabled={creating}><Plus size={16} /> إضافة المندوب</button>
-      </form>
-    </div>}
+    {tab === "history" && <OrdersHistoryPanel token={session.token} canDelete={session.user.role === "ADMIN"} setError={setError} setNotice={setNotice} />}
+    {tab === "drivers" && <DriversManagementPanel token={session.token} canManage={session.user.role === "ADMIN"} setError={setError} setNotice={setNotice} />}
+    {tab === "customers" && session.user.role === "ADMIN" && <CustomersManagementPanel token={session.token} setError={setError} setNotice={setNotice} />}
     {tab === "settings" && <form className="card settings-form" onSubmit={(e) => void saveSettings(e)}><div className="section-heading"><span className="step-number pale"><Settings2 size={18} /></span><div><h2>إعدادات المتجر</h2><p className="muted">خصص تفاصيل متجرك وطريقة التسعير.</p></div></div>
       <div className="settings-fields"><label>اسم المتجر<input required value={settings.storeName} onChange={(e) => setSettings({ ...settings, storeName: e.target.value })} /></label>
         <label>العملة<input required maxLength={12} value={settings.currency} onChange={(e) => setSettings({ ...settings, currency: e.target.value })} /></label>
@@ -705,6 +828,261 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
         <WebAppCard title={`${settings.storeName} - الإدارة`} description="تسعير الطلبات وإدارة المناديب وإعدادات المتجر." href="/admin" icon={<Settings2 size={21} />} tone="admin" />
       </div>
     </section>}
+  </div>;
+}
+
+function OrdersHistoryPanel({ token, canDelete, setError, setNotice }: {
+  token: string;
+  canDelete: boolean;
+  setError: (message: string) => void;
+  setNotice: (message: string) => void;
+}) {
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [expandedId, setExpandedId] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setQuery(search.trim()); setPage(1); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams({ page: String(page) });
+      if (query) params.set("q", query);
+      if (status) params.set("status", status);
+      const data = await request<{ orders: Order[]; total: number; pages: number }>(`/api/admin/orders?${params}`, {}, token);
+      setOrders(data.orders); setTotal(data.total); setPages(data.pages);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "تعذر تحميل سجل الطلبات.");
+    } finally { setLoading(false); }
+  }, [page, query, status, token, setError]);
+  useEffect(() => { void load(); }, [load]);
+  const deleteOrder = async (order: Order) => {
+    if (!window.confirm(`حذف الطلب #${order.id.slice(-6)}؟ سيُحذف سجل الأصناف والصور والأحداث، ولا يمكن التراجع.`)) return;
+    try {
+      await request(`/api/admin/orders/${order.id}`, { method: "DELETE" }, token);
+      setNotice("تم حذف سجل الطلب.");
+      await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر حذف الطلب."); }
+  };
+  return <section className="card management-panel">
+    <div className="section-heading"><span className="step-number pale"><Clock3 size={18} /></span><div><h2>سجل الطلبات الكامل</h2><p className="muted">{total.toLocaleString("ar")} سجل، مع البحث حسب العميل أو رقم الطلب.</p></div></div>
+    <div className="management-filters">
+      <label className="search-field"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="اسم العميل أو الجوال أو رقم الطلب" /></label>
+      <select aria-label="تصفية حسب الحالة" value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
+        <option value="">كل الحالات</option>{Object.entries(statuses).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
+      <button className="button secondary" onClick={() => void load()}><RefreshCw size={15} className={loading ? "spin" : ""} /> تحديث السجل</button>
+    </div>
+    {orders.length ? <div className="history-list">{orders.map((order) => <article className="history-order" key={order.id}>
+      <div className="history-order-head">
+        <button className="history-order-summary" onClick={() => setExpandedId(expandedId === order.id ? "" : order.id)}>
+          <span><b>{order.customerName}</b><small>{order.customerPhone} · #{order.id.slice(-7)}</small></span>
+          <span className={`status-pill pill-${order.status.toLowerCase()}`}>{statuses[order.status]}</span>
+          <time>{new Date(order.createdAt).toLocaleString("ar")}</time>
+        </button>
+        {canDelete && <button className="icon-button danger-icon" aria-label="حذف سجل الطلب" title="حذف الطلب" onClick={() => void deleteOrder(order)}><Trash2 size={16} /></button>}
+      </div>
+      {expandedId === order.id && <div className="history-order-details">
+        <p><b>الطلب:</b> {order.rawText}</p><p><b>العنوان:</b> {order.address}</p>
+        <p><b>المبلغ:</b> {money(order.total, "ر.س")} · <b>المندوب:</b> {order.assignedDriver?.name || "—"}</p>
+        {order.items.length > 0 && <ul>{order.items.map((item) => <li key={item.id}>{item.name} ({item.quantity}) — {money(item.lineTotal, "ر.س")}</li>)}</ul>}
+        {order.photos?.length ? <OrderPhotoGallery orderId={order.id} photos={order.photos} token={token} setError={setError} /> : null}
+        {order.events?.map((event, index) => <small className="history-event" key={`${event.status}-${event.createdAt}-${index}`}>{new Date(event.createdAt).toLocaleString("ar")} · {statuses[event.status]}{event.message ? ` — ${event.message}` : ""}</small>)}
+      </div>}
+    </article>)}</div> : <EmptyState title={loading ? "جارٍ تحميل السجل" : "لا توجد طلبات"} body="غيّر كلمات البحث أو مرشّح الحالة." />}
+    <div className="history-pagination"><button className="button secondary" disabled={page <= 1 || loading} onClick={() => setPage((current) => current - 1)}>السابق</button><span>صفحة {page.toLocaleString("ar")} من {Math.max(pages, 1).toLocaleString("ar")}</span><button className="button secondary" disabled={page >= pages || loading} onClick={() => setPage((current) => current + 1)}>التالي</button></div>
+  </section>;
+}
+
+function DriversManagementPanel({ token, canManage, setError, setNotice }: {
+  token: string;
+  canManage: boolean;
+  setError: (message: string) => void;
+  setNotice: (message: string) => void;
+}) {
+  const [drivers, setDrivers] = useState<DriverAccount[]>([]);
+  const [newDriver, setNewDriver] = useState({ name: "", email: "", phone: "", password: "" });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({ name: "", email: "", phone: "", password: "", active: true });
+  const [notification, setNotification] = useState({ title: "تحديث من المتجر", body: "" });
+  const [loading, setLoading] = useState(false);
+  const load = useCallback(async () => {
+    try {
+      const data = await request<{ drivers: DriverAccount[] }>("/api/admin/drivers", {}, token);
+      setDrivers(data.drivers);
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر تحميل حسابات المندوبين."); }
+  }, [token, setError]);
+  useEffect(() => { void load(); }, [load]);
+  const create = async (event: FormEvent) => {
+    event.preventDefault(); setLoading(true);
+    try {
+      await request("/api/admin/drivers", { method: "POST", body: JSON.stringify(newDriver) }, token);
+      setNewDriver({ name: "", email: "", phone: "", password: "" });
+      setNotice("تم إنشاء حساب المندوب."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر إنشاء حساب المندوب."); }
+    finally { setLoading(false); }
+  };
+  const beginEdit = (driver: DriverAccount) => {
+    setEditing(driver.id);
+    setEditForm({ name: driver.name, email: driver.email, phone: driver.phone || "", password: "", active: driver.active });
+  };
+  const save = async (driverId: string) => {
+    try {
+      const { password, ...details } = editForm;
+      await request(`/api/admin/drivers/${driverId}`, { method: "PUT", body: JSON.stringify({ ...details, ...(password ? { password } : {}) }) }, token);
+      setEditing(null); setNotice("تم تحديث حساب المندوب."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر تحديث الحساب."); }
+  };
+  const remove = async (driver: DriverAccount) => {
+    if (!window.confirm(`حذف حساب المندوب ${driver.name}؟`)) return;
+    try {
+      await request(`/api/admin/drivers/${driver.id}`, { method: "DELETE" }, token);
+      setNotice("تم حذف حساب المندوب."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر حذف حساب المندوب."); }
+  };
+  const send = async (recipientId: string) => {
+    if (!notification.body.trim()) { setError("اكتب نص الإشعار أولاً."); return; }
+    try {
+      const data = await request<{ pushConfigured: boolean; pushSent: number }>("/api/admin/notifications", {
+        method: "POST", body: JSON.stringify({ recipientType: "USER", recipientId, ...notification })
+      }, token);
+      setNotice(!data.pushConfigured ? "حُفظ الإشعار، لكن يلزم إعداد VAPID لإرساله والجهاز مغلق."
+        : data.pushSent ? `تم إرسال الإشعار إلى ${data.pushSent} جهاز للمندوب.`
+          : "حُفظ الإشعار، لكن المندوب لم يفعّل إشعارات هذا الجهاز بعد.");
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر إرسال الإشعار."); }
+  };
+  return <div className="accounts-layout">
+    <section className="card management-panel"><div className="section-heading"><span className="step-number pale"><Truck size={18} /></span><div><h2>حسابات المندوبين</h2><p className="muted">عرض وتعديل حالة الحساب وإرسال إشعار خاص.</p></div></div>
+      {drivers.length ? drivers.map((driver) => <article className="account-row" key={driver.id}>
+        {editing === driver.id ? <div className="account-edit">
+          <label>الاسم<input value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} /></label>
+          <label>البريد<input type="email" dir="ltr" value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} /></label>
+          <label>الجوال<input inputMode="tel" value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} /></label>
+          <label className="account-active"><input type="checkbox" checked={editForm.active} onChange={(e) => setEditForm({ ...editForm, active: e.target.checked })} /> حساب نشط وقابل لتسجيل الدخول</label>
+          <label>كلمة مرور جديدة <span className="optional">اختياري، 12 محرفاً على الأقل</span><input type="password" dir="ltr" minLength={12} value={editForm.password} onChange={(e) => setEditForm({ ...editForm, password: e.target.value })} /></label>
+          <div className="account-actions"><button className="button primary" onClick={() => void save(driver.id)}><Check size={15} /> حفظ</button><button className="button quiet" onClick={() => setEditing(null)}>إلغاء</button></div>
+        </div> : <div className="account-summary">
+          <span className="avatar"><UserRound size={17} /></span><div><b>{driver.name}</b><small>{driver.email} · {driver.phone || "لا يوجد جوال"}</small></div>
+          <span className={`availability ${driver.active ? "available" : ""}`}>{driver.active ? "نشط" : "متوقف"}</span>
+          {canManage && <button className="icon-button" aria-label="تعديل" onClick={() => beginEdit(driver)}><Pencil size={15} /></button>}
+          {canManage && <button className="icon-button danger-icon" aria-label="حذف" onClick={() => void remove(driver)}><Trash2 size={15} /></button>}
+        </div>}
+        {canManage && editing !== driver.id && <div className="account-notify"><input aria-label="عنوان الإشعار للمندوب" value={notification.title} onChange={(e) => setNotification({ ...notification, title: e.target.value })} placeholder="عنوان الإشعار" /><input aria-label="نص الإشعار للمندوب" value={notification.body} onChange={(e) => setNotification({ ...notification, body: e.target.value })} placeholder="اكتب رسالة خاصة للمندوب" /><button className="button secondary" onClick={() => void send(driver.id)}><Bell size={14} /> إرسال</button></div>}
+      </article>) : <EmptyState title="لا يوجد مندوبون" body="أنشئ حساب أول مندوب من النموذج." />}
+    </section>
+    {canManage && <form className="card settings-card management-form" onSubmit={(event) => void create(event)}><h2>إضافة مندوب</h2>
+      <label>الاسم<input required minLength={2} value={newDriver.name} onChange={(e) => setNewDriver({ ...newDriver, name: e.target.value })} /></label>
+      <label>البريد الإلكتروني<input type="email" required dir="ltr" value={newDriver.email} onChange={(e) => setNewDriver({ ...newDriver, email: e.target.value })} /></label>
+      <label>رقم الجوال<input inputMode="tel" value={newDriver.phone} onChange={(e) => setNewDriver({ ...newDriver, phone: e.target.value })} /></label>
+      <label>كلمة المرور الأولية<input type="password" required minLength={12} maxLength={72} dir="ltr" value={newDriver.password} onChange={(e) => setNewDriver({ ...newDriver, password: e.target.value })} /></label>
+      <button className="button primary" disabled={loading}><Plus size={16} /> إنشاء حساب المندوب</button>
+    </form>}
+  </div>;
+}
+
+function CustomersManagementPanel({ token, setError, setNotice }: {
+  token: string;
+  setError: (message: string) => void;
+  setNotice: (message: string) => void;
+}) {
+  const [customers, setCustomers] = useState<CustomerAccount[]>([]);
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [newCustomer, setNewCustomer] = useState({ name: "", phone: "", address: "" });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({ name: "", phone: "", address: "", latitude: "", longitude: "" });
+  const [notification, setNotification] = useState({ title: "رسالة من المتجر", body: "" });
+  const load = useCallback(async () => {
+    try {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set("q", search.trim());
+      params.set("page", String(page));
+      const data = await request<{ customers: CustomerAccount[]; total: number; pages: number }>(`/api/admin/customers?${params}`, {}, token);
+      setCustomers(data.customers); setTotal(data.total); setPages(data.pages);
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر تحميل حسابات العملاء."); }
+  }, [search, page, token, setError]);
+  useEffect(() => { setPage(1); }, [search]);
+  useEffect(() => { const timer = window.setTimeout(() => void load(), 200); return () => window.clearTimeout(timer); }, [load]);
+  const create = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      await request("/api/admin/customers", { method: "POST", body: JSON.stringify(newCustomer) }, token);
+      setNewCustomer({ name: "", phone: "", address: "" });
+      setNotice("تم إنشاء حساب العميل."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر إنشاء حساب العميل."); }
+  };
+  const beginEdit = (customer: CustomerAccount) => {
+    setEditing(customer.id); setEditForm({
+      name: customer.name, phone: customer.phone, address: customer.address,
+      latitude: customer.latitude == null ? "" : String(customer.latitude),
+      longitude: customer.longitude == null ? "" : String(customer.longitude)
+    });
+  };
+  const save = async (customerId: string) => {
+    try {
+      const { latitude, longitude, ...details } = editForm;
+      await request(`/api/admin/customers/${customerId}`, { method: "PUT", body: JSON.stringify({
+        ...details,
+        latitude: latitude.trim() ? Number(latitude) : null,
+        longitude: longitude.trim() ? Number(longitude) : null
+      }) }, token);
+      setEditing(null); setNotice("تم تحديث حساب العميل."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر تحديث حساب العميل."); }
+  };
+  const remove = async (customer: CustomerAccount) => {
+    if (!window.confirm(`حذف حساب ${customer.name}؟ ستبقى سجلات طلباته محفوظة.`)) return;
+    try {
+      await request(`/api/admin/customers/${customer.id}`, { method: "DELETE" }, token);
+      setNotice("تم حذف حساب العميل مع الاحتفاظ بسجلات طلباته."); await load();
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر حذف حساب العميل."); }
+  };
+  const send = async (recipientId: string) => {
+    if (!notification.body.trim()) { setError("اكتب نص الإشعار أولاً."); return; }
+    try {
+      const data = await request<{ pushConfigured: boolean; pushSent: number }>("/api/admin/notifications", {
+        method: "POST", body: JSON.stringify({ recipientType: "CUSTOMER", recipientId, ...notification })
+      }, token);
+      setNotice(!data.pushConfigured ? "حُفظ الإشعار، لكن يلزم إعداد VAPID لإرساله والجهاز مغلق."
+        : data.pushSent ? `تم إرسال الإشعار إلى ${data.pushSent} جهاز للعميل.`
+          : "حُفظ الإشعار، لكن العميل لم يفعّل إشعارات هذا الجهاز بعد.");
+    } catch (error) { setError(error instanceof Error ? error.message : "تعذر إرسال الإشعار."); }
+  };
+  return <div className="accounts-layout">
+    <section className="card management-panel"><div className="section-heading"><span className="step-number pale"><UserRound size={18} /></span><div><h2>حسابات العملاء</h2><p className="muted">عرض {customers.length.toLocaleString("ar")} من {total.toLocaleString("ar")}، تحفظ تلقائياً من الطلبات.</p></div></div>
+      <label className="search-field"><Search size={16} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="ابحث بالاسم أو رقم الجوال" /></label>
+      {customers.length ? customers.map((customer) => <article className="account-row" key={customer.id}>
+        {editing === customer.id ? <div className="account-edit">
+          <label>الاسم<input value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} /></label>
+          <label>رقم الجوال<input inputMode="tel" value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} /></label>
+          <label>العنوان<input value={editForm.address} onChange={(e) => setEditForm({ ...editForm, address: e.target.value })} /></label>
+          <label>خط العرض<input type="number" step="any" min="-90" max="90" value={editForm.latitude} onChange={(e) => setEditForm({ ...editForm, latitude: e.target.value })} /></label>
+          <label>خط الطول<input type="number" step="any" min="-180" max="180" value={editForm.longitude} onChange={(e) => setEditForm({ ...editForm, longitude: e.target.value })} /></label>
+          <div className="account-actions"><button className="button primary" onClick={() => void save(customer.id)}><Check size={15} /> حفظ</button><button className="button quiet" onClick={() => setEditing(null)}>إلغاء</button></div>
+        </div> : <div className="account-summary">
+          <span className="avatar"><UserRound size={17} /></span><div><b>{customer.name}</b><small>{customer.phone} · {customer.orderCount.toLocaleString("ar")} طلب · {customer.address || "لا يوجد عنوان"}</small></div>
+          <button className="icon-button" aria-label="تعديل" onClick={() => beginEdit(customer)}><Pencil size={15} /></button>
+          <button className="icon-button danger-icon" aria-label="حذف" onClick={() => void remove(customer)}><Trash2 size={15} /></button>
+        </div>}
+        {editing !== customer.id && <div className="account-notify"><input aria-label="عنوان الإشعار للعميل" value={notification.title} onChange={(e) => setNotification({ ...notification, title: e.target.value })} placeholder="عنوان الإشعار" /><input aria-label="نص الإشعار للعميل" value={notification.body} onChange={(e) => setNotification({ ...notification, body: e.target.value })} placeholder="اكتب رسالة خاصة لهذا العميل" /><button className="button secondary" onClick={() => void send(customer.id)}><Bell size={14} /> إرسال</button></div>}
+      </article>) : <EmptyState title="لا يوجد عملاء مطابقون" body="تُنشأ حسابات العملاء تلقائياً مع أول طلب." />}
+      <div className="history-pagination"><button className="button secondary" disabled={page <= 1} onClick={() => setPage((current) => current - 1)}>السابق</button><span>صفحة {page.toLocaleString("ar")} من {Math.max(pages, 1).toLocaleString("ar")}</span><button className="button secondary" disabled={page >= pages} onClick={() => setPage((current) => current + 1)}>التالي</button></div>
+    </section>
+    <form className="card settings-card management-form" onSubmit={(event) => void create(event)}><h2>إضافة حساب عميل</h2>
+      <label>الاسم<input required minLength={2} value={newCustomer.name} onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })} /></label>
+      <label>رقم الجوال<input required minLength={5} inputMode="tel" value={newCustomer.phone} onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })} /></label>
+      <label>العنوان<input value={newCustomer.address} onChange={(e) => setNewCustomer({ ...newCustomer, address: e.target.value })} /></label>
+      <button className="button primary"><Plus size={16} /> إضافة العميل</button>
+    </form>
   </div>;
 }
 
@@ -748,7 +1126,7 @@ function DriverPage({ session, setError, setNotice }: { session: StaffSession; s
     ...current, [id]: { method: current[id]?.method || "CASH", amount: current[id]?.amount || "", [field]: value }
   }));
   const assigned = orders.filter((order) => order.status === "OUT_FOR_DELIVERY");
-  return <div className="driver-page"><div className="driver-welcome"><div className="driver-avatar"><Truck size={25} /></div><div><span className="eyebrow">يومك سعيد</span><h1>أهلاً، {session.user.name}</h1><p>طلباتك المسندة تظهر هنا، بالتوفيق!</p></div><button className="icon-button" onClick={() => void refresh(true)} aria-label="تحديث الطلبات"><RefreshCw size={18} className={refreshing ? "spin" : ""} /></button></div>
+  return <div className="driver-page"><div className="driver-welcome"><div className="driver-avatar"><Truck size={25} /></div><div><span className="eyebrow">يومك سعيد</span><h1>أهلاً، {session.user.name}</h1><p>طلباتك المسندة تظهر هنا، بالتوفيق!</p></div><NotificationsCenter sessionToken={session.token} setError={setError} setNotice={setNotice} /><button className="icon-button" onClick={() => void refresh(true)} aria-label="تحديث الطلبات"><RefreshCw size={18} className={refreshing ? "spin" : ""} /></button></div>
     <div className="driver-summary"><span><b>{assigned.length}</b><small>طلب قيد التوصيل</small></span><span><b>{orders.filter((o) => o.status === "DELIVERED").length}</b><small>تم تسليمه اليوم</small></span></div>
     {assigned.length === 0 ? <div className="card driver-empty"><span className="empty-icon"><PackageCheck size={30} /></span><h2>أنت على أتم الاستعداد</h2><p className="muted">ما فيه طلبات للتوصيل حالياً. بنحدث القائمة تلقائياً.</p><button className="button secondary" onClick={() => void refresh(true)}><RefreshCw size={15} /> تحديث الطلبات</button></div> :
       <div className="driver-orders">{assigned.map((order) => {

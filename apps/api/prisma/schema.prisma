@@ -28,6 +28,11 @@ enum CollectionMethod {
   TRANSFER
 }
 
+enum NotificationRecipientType {
+  USER
+  CUSTOMER
+}
+
 model User {
   id           String   @id @default(cuid())
   name         String
@@ -37,6 +42,8 @@ model User {
   role         Role
   active       Boolean  @default(true)
   assigned     Order[]  @relation("AssignedDriver")
+  pushSubscriptions PushSubscription[]
+  notifications Notification[] @relation("UserNotifications")
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }
@@ -46,6 +53,8 @@ model Order {
   trackingTokenHash  String
   customerName       String
   customerPhone      String
+  customerId         String?
+  customer           Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
   rawText            String
   address            String
   latitude           Float?
@@ -68,6 +77,57 @@ model Order {
 
   @@index([status, createdAt])
   @@index([assignedDriverId, status])
+}
+
+model Customer {
+  id              String             @id @default(cuid())
+  name            String
+  phone           String             @unique
+  address         String             @default("")
+  latitude        Float?
+  longitude       Float?
+  orders          Order[]
+  pushSubscriptions PushSubscription[]
+  notifications   Notification[]    @relation("CustomerNotifications")
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  @@index([name])
+}
+
+model PushSubscription {
+  id         String   @id @default(cuid())
+  endpoint   String   @unique
+  p256dh     String
+  auth       String
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([userId])
+  @@index([customerId])
+}
+
+model Notification {
+  id          String                    @id @default(cuid())
+  recipientType NotificationRecipientType
+  recipientId String
+  title       String
+  body        String
+  url         String                    @default("/")
+  readAt      DateTime?
+  createdAt   DateTime                  @default(now())
+  user        User?                     @relation("UserNotifications", fields: [userId], references: [id], onDelete: Cascade)
+  customer    Customer?                 @relation("CustomerNotifications", fields: [customerId], references: [id], onDelete: Cascade)
+  userId      String?
+  customerId  String?
+
+  @@index([recipientType, recipientId, createdAt])
+  @@index([userId])
+  @@index([customerId])
 }
 
 model OrderPhoto {

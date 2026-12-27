@@ -46,3 +46,39 @@ self.addEventListener("fetch", (event) => {
     );
   }
 });
+
+self.addEventListener("push", (event) => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch (error) {
+    console.error("Could not parse push notification.", error);
+  }
+  const title = payload.title || "إشعار من البقالة";
+  event.waitUntil(self.registration.showNotification(title, {
+    body: payload.body || "لديك تحديث جديد.",
+    icon: "/icons/admin-192.png",
+    badge: "/icons/admin-192.png",
+    tag: payload.tag || "grocery-notification",
+    renotify: true,
+    requireInteraction: true,
+    silent: false,
+    vibrate: [250, 100, 250, 100, 350],
+    data: { url: payload.url || "/" },
+    actions: [{ action: "open", title: "فتح التطبيق" }]
+  }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const target = new URL(event.notification.data?.url || "/", self.location.origin).href;
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
+    if (existing) {
+      await existing.navigate(target);
+      return existing.focus();
+    }
+    return self.clients.openWindow(target);
+  })());
+});
