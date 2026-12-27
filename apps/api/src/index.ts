@@ -750,8 +750,9 @@ const driverSchema = z.object({
 });
 app.post("/api/admin/drivers", authenticate, allow(Role.ADMIN), route(async (req, res) => {
   const input = driverSchema.parse(req.body);
+  const { password, ...details } = input;
   const driver = await prisma.user.create({
-    data: { ...input, email: input.email.toLowerCase(), passwordHash: await bcrypt.hash(input.password, 12), role: Role.DRIVER },
+    data: { ...details, email: details.email.toLowerCase(), passwordHash: await bcrypt.hash(password, 12), role: Role.DRIVER },
     select: { id: true, name: true, email: true, phone: true, active: true, createdAt: true }
   });
   res.status(201).json({ driver });
