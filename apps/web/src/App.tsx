@@ -14,9 +14,9 @@ type OrderStatus = "SUBMITTED" | "PRICED_PENDING_APPROVAL" | "APPROVED_PREPARING
 type Item = { id?: string; name: string; quantity: string; unitPrice: string | number; lineTotal: string | number };
 type Order = {
   id: string; customerName: string; customerPhone: string; rawText: string; address: string; notes?: string | null;
-  latitude?: number | null; longitude?: number | null; photos?: Array<{ id: string; caption: string; contentType: string }>;
+  latitude?: number | null; longitude?: number | null; photos?: Array<{ id: string; sender: "CUSTOMER" | "STAFF"; caption: string; contentType: string }>;
   status: OrderStatus; items: Item[]; deliveryFee: string | number; total: string | number;
-  quoteExpiresAt?: string | null; customerChangeNote?: string | null; createdAt: string; updatedAt: string;
+  quoteExpiresAt?: string | null; customerChangeNote?: string | null; staffResponseNote?: string | null; createdAt: string; updatedAt: string;
   assignedDriver?: { id: string; name: string } | null; collectionMethod?: "CASH" | "TRANSFER" | null;
   collectedAmount?: string | number | null; events?: Array<{ status: OrderStatus; message?: string | null; createdAt: string }>;
 };
@@ -446,38 +446,55 @@ function NotificationsCenter({ sessionToken, tracking, setError, setNotice }: {
   </div>;
 }
 
-function OrderPhotoGallery({ orderId, photos, token, setError }: {
+function OrderPhotoGallery({ orderId, photos, token, setError, trackingToken }: {
   orderId: string;
   photos: NonNullable<Order["photos"]>;
   token: string;
   setError: (message: string) => void;
+  trackingToken?: string;
 }) {
   const [images, setImages] = useState<Record<string, string>>({});
+  const [failed, setFailed] = useState<Record<string, boolean>>({});
+  const setErrorRef = useRef(setError);
+  setErrorRef.current = setError;
   const photoKey = photos.map((photo) => photo.id).join(",");
   useEffect(() => {
     let cancelled = false;
     const urls: string[] = [];
+    setImages({});
+    setFailed({});
     void Promise.all(photos.map(async (photo) => {
-      const response = await fetch(`${API}/api/orders/${orderId}/photos/${photo.id}`, { headers: { Authorization: `Bearer ${token}` } });
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({})) as { error?: string };
-        throw new Error(data.error || "تعذر تحميل صورة المنتج.");
+      try {
+        const headers: Record<string, string> = trackingToken
+          ? { "X-Tracking-Token": trackingToken }
+          : { Authorization: `Bearer ${token}` };
+        const response = await fetch(`${API}/api/orders/${orderId}/photos/${photo.id}`, { headers });
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({})) as { error?: string };
+          throw new Error(data.error || "تعذر تحميل صورة المنتج.");
+        }
+        const blob = await response.blob();
+        if (!blob.type.startsWith("image/")) throw new Error("استجابة صورة المنتج ليست ملف صورة صالحاً.");
+        const url = URL.createObjectURL(blob);
+        urls.push(url);
+        return [photo.id, url] as const;
+      } catch (error) {
+        if (!cancelled) {
+          setFailed((current) => ({ ...current, [photo.id]: true }));
+          setErrorRef.current(error instanceof Error ? error.message : "تعذر تحميل صورة المنتج.");
+        }
+        return null;
       }
-      const url = URL.createObjectURL(await response.blob());
-      urls.push(url);
-      return [photo.id, url] as const;
     })).then((entries) => {
-      if (!cancelled) setImages(Object.fromEntries(entries));
+      if (!cancelled) setImages(Object.fromEntries(entries.filter((entry): entry is readonly [string, string] => entry !== null)));
       else urls.forEach((url) => URL.revokeObjectURL(url));
-    }).catch((error: unknown) => {
-      if (!cancelled) setError(error instanceof Error ? error.message : "تعذر تحميل صور الطلب.");
     });
     return () => { cancelled = true; urls.forEach((url) => URL.revokeObjectURL(url)); };
-  }, [orderId, photoKey, token, setError]);
+  }, [orderId, photoKey, token, trackingToken]);
   if (!photos.length) return null;
   return <div className="order-photo-gallery">{photos.map((photo) => <figure key={photo.id}>
-    {images[photo.id] ? <img src={images[photo.id]} alt={photo.caption} /> : <span className="photo-loading"><ImagePlus size={18} /></span>}
-    <figcaption>{photo.caption}</figcaption>
+    {images[photo.id] ? <a href={images[photo.id]} target="_blank" rel="noreferrer"><img src={images[photo.id]} alt={photo.caption} /></a> : <span className={`photo-loading ${failed[photo.id] ? "photo-failed" : ""}`}>{failed[photo.id] ? "تعذر عرض الصورة" : <ImagePlus size={18} />}</span>}
+    <figcaption>{photo.sender === "STAFF" ? "من المتجر · " : ""}{photo.caption}</figcaption>
   </figure>)}</div>;
 }
 
@@ -588,7 +605,7 @@ function CustomerPage({ setError, setNotice }: { setError: (message: string) => 
         <p>أرسل قائمتك كما تحب. نجهزها ونسعّرها لك قبل ما نعتمد أي شيء.</p>
         <div className="hero-points"><span><CheckCircle2 size={17} /> أسعار واضحة قبل التأكيد</span><span><Truck size={18} /> توصيل لباب البيت</span></div>
       </div>
-      <div className="hero-art"><div className="sun-disc" />{storeSettings.logoUrl ? <img className="store-logo" src={storeSettings.logoUrl} alt={storeSettings.storeName} /> : <><span className="hero-emoji">🥬</span><span className="hero-emoji second">🍊</span></>}<span className="hero-sticker">طازج<br />كل يوم</span></div>
+      <div className={`hero-art ${storeSettings.logoUrl ? "has-store-logo" : ""}`}><div className="sun-disc" />{storeSettings.logoUrl ? <img className="store-logo" src={storeSettings.logoUrl} alt={storeSettings.storeName} /> : <><span className="hero-emoji">🥬</span><span className="hero-emoji second">🍊</span></>}<span className="hero-sticker">طازج<br />كل يوم</span></div>
       <div className="hero-wave" />
     </section>
     <div className="customer-columns">
@@ -624,6 +641,8 @@ function CustomerPage({ setError, setNotice }: { setError: (message: string) => 
                   return <div key={status} className={`timeline-step ${done ? "done" : ""} ${order.status === status ? "current" : ""}`}><span>{done ? <Check size={13} /> : <i />}</span><b>{statuses[status]}</b></div>;
                 })}
               </div>
+              {order.photos?.length ? <OrderPhotoGallery orderId={order.id} photos={order.photos} token="" trackingToken={tracking.token} setError={setError} /> : null}
+              {order.status === "PRICED_PENDING_APPROVAL" && order.staffResponseNote && <div className="store-response-note"><b>رسالة من المتجر</b><p>{order.staffResponseNote}</p><small>يمكنك الموافقة على التسعير أو إرسال ملاحظتك للمتجر.</small></div>}
               {order.status === "PRICED_PENDING_APPROVAL" && <>
                 <div className="quote-table">
                           <div className="quote-label"><b>تفاصيل التسعير</b><small>{quoteExpired ? "انتهت صلاحية هذا التسعير" : `صالح حتى ${order.quoteExpiresAt ? new Date(order.quoteExpiresAt).toLocaleString("ar") : "—"}`}</small></div>
@@ -632,7 +651,7 @@ function CustomerPage({ setError, setNotice }: { setError: (message: string) => 
                           <div className="quote-total"><span>الإجمالي</span><b>{money(order.total, storeSettings.currency)}</b></div>
                 </div>
                 <div className="customer-actions"><button className="button primary" disabled={quoteExpired} onClick={() => void customerAction("approve")}><Check size={16} /> أوافق وابدأ التجهيز</button>
-                          <button className="button secondary" disabled={quoteExpired} onClick={() => { const note = window.prompt("اكتب ما تريد تعديله:"); if (note?.trim()) { void request<{ order: Order }>(`/api/orders/${tracking.id}/customer-action`, { method: "POST", headers: { "X-Tracking-Token": tracking.token }, body: JSON.stringify({ action: "change", note }) }).then((data) => { setOrder(data.order); setNotice("وصل طلب التعديل إلى المستلم."); }).catch((e: unknown) => setError(e instanceof Error ? e.message : "تعذر إرسال التعديل.")); } }}><ArrowUpRight size={16} /> أطلب تعديل</button>
+                          <button className="button secondary" disabled={quoteExpired} onClick={() => { const note = window.prompt("اكتب ملاحظتك أو ما تريد تعديله على السعر أو الصورة:"); if (note?.trim()) { void request<{ order: Order }>(`/api/orders/${tracking.id}/customer-action`, { method: "POST", headers: { "X-Tracking-Token": tracking.token }, body: JSON.stringify({ action: "change", note }) }).then((data) => { setOrder(data.order); setNotice("وصلت ملاحظتك إلى المتجر."); }).catch((e: unknown) => setError(e instanceof Error ? e.message : "تعذر إرسال الملاحظة.")); } }}><ArrowUpRight size={16} /> أرسل ملاحظة</button>
                   <button className="button quiet danger" onClick={() => void customerAction("cancel")}><X size={16} /> إلغاء</button>
                 </div>
               </>}
@@ -661,6 +680,9 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
   const [selected, setSelected] = useState<string>("");
   const [drafts, setDrafts] = useState<DraftItem[]>([]);
   const [fee, setFee] = useState("10");
+  const [staffNote, setStaffNote] = useState("");
+  const [staffPhotos, setStaffPhotos] = useState<PhotoAttachment[]>([]);
+  const [sendingStaffResponse, setSendingStaffResponse] = useState(false);
   const [tab, setTab] = useState<"orders" | "history" | "drivers" | "customers" | "settings" | "apps">("orders");
   const [loading, setLoading] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem("order-alert-sound") === "on");
@@ -708,8 +730,10 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
     const textItems = order.rawText === "منتج/منتجات مرفقة بالصور" ? [] :
       order.rawText.split(/[\n،,]+/).map((name) => name.trim()).filter(Boolean).map((name) => ({ name, quantity: "1", unitPrice: "" }));
     setDrafts(order.items.length ? order.items.map((item) => ({ name: item.name, quantity: item.quantity, unitPrice: String(item.unitPrice) })) :
-      [...textItems, ...(order.photos || []).map((photo) => ({ name: photo.caption, quantity: "1", unitPrice: "" }))]);
+      [...textItems, ...(order.photos || []).filter((photo) => photo.sender === "CUSTOMER").map((photo) => ({ name: photo.caption, quantity: "1", unitPrice: "" }))]);
     setFee(String(order.deliveryFee || settings.deliveryFee));
+    setStaffNote(order.staffResponseNote || "");
+    setStaffPhotos([]);
   }
   const activeOrder = orders.find((o) => o.id === selected);
   const savePrice = async () => {
@@ -735,6 +759,32 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
       await request(`/api/orders/${activeOrder.id}/reject`, { method: "POST" }, session.token);
       setNotice("تم رفض الطلب."); await refresh(true);
     } catch (e) { setError(e instanceof Error ? e.message : "تعذر رفض الطلب."); }
+  };
+  const addStaffPhotos = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (staffPhotos.length + files.length > 3) { setError("يمكن إرفاق ثلاث صور كحد أقصى في كل رسالة."); return; }
+    try {
+      const attachments = await Promise.all(files.map(async (file) => ({
+        caption: file.name.replace(/\.[^.]+$/, "").slice(0, 100) || "صورة من المتجر",
+        dataUrl: await resizeImage(file)
+      })));
+      setStaffPhotos((current) => [...current, ...attachments]);
+    } catch (e) { setError(e instanceof Error ? e.message : "تعذر تجهيز صورة المتجر."); }
+  };
+  const sendStaffResponse = async () => {
+    if (!activeOrder) return;
+    setSendingStaffResponse(true);
+    try {
+      await request(`/api/orders/${activeOrder.id}/staff-response`, {
+        method: "POST",
+        body: JSON.stringify({ note: staffNote, photos: staffPhotos })
+      }, session.token);
+      setStaffPhotos([]);
+      setNotice("تم إرسال الصورة أو الملاحظة للعميل.");
+      await refresh(true);
+    } catch (e) { setError(e instanceof Error ? e.message : "تعذر إرسال الرسالة للعميل."); }
+    finally { setSendingStaffResponse(false); }
   };
   const saveSettings = async (event: FormEvent) => {
     event.preventDefault();
@@ -793,6 +843,13 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
             <button className="button primary wide" onClick={() => void savePrice()}><Send size={16} /> إرسال التسعير للعميل</button>
             {activeOrder.status === "SUBMITTED" && <button className="button quiet danger wide" onClick={() => void rejectOrder()}><X size={15} /> رفض الطلب</button>}
           </div>}
+          {activeOrder.status === "PRICED_PENDING_APPROVAL" && <section className="staff-response-editor">
+            <div><h3>صورة أو ملاحظة للعميل</h3><p className="muted">أرسل صورة المنتج أو توضيحاً؛ سيظهر للعميل مع خيارات الموافقة وإرسال ملاحظة.</p></div>
+            <label>ملاحظة من المتجر<textarea rows={3} maxLength={1000} value={staffNote} onChange={(event) => setStaffNote(event.target.value)} placeholder="مثال: هذا هو المنتج المتوفر، هل يناسبك؟" /></label>
+            <label className="button secondary photo-pick"><ImagePlus size={16} /> إرفاق صورة للعميل<input type="file" accept="image/*" capture="environment" multiple onChange={(event) => void addStaffPhotos(event)} disabled={staffPhotos.length >= 3} /></label>
+            {staffPhotos.length > 0 && <div className="attachment-list">{staffPhotos.map((photo, index) => <div className="attachment-row" key={`${index}-${photo.caption}`}><img src={photo.dataUrl} alt={photo.caption} /><input aria-label="وصف الصورة المرسلة للعميل" maxLength={160} value={photo.caption} onChange={(event) => setStaffPhotos((current) => current.map((item, photoIndex) => photoIndex === index ? { ...item, caption: event.target.value } : item))} /><button type="button" className="icon-button remove-item" onClick={() => setStaffPhotos((current) => current.filter((_, photoIndex) => photoIndex !== index))} aria-label="إزالة الصورة"><X size={15} /></button></div>)}</div>}
+            <button type="button" className="button primary wide" disabled={sendingStaffResponse || (!staffNote.trim() && staffPhotos.length === 0)} onClick={() => void sendStaffResponse()}><Send size={16} /> {sendingStaffResponse ? "جارٍ الإرسال…" : "إرسال للعميل"}</button>
+          </section>}
           {activeOrder.status === "APPROVED_PREPARING" && <div className="assign-panel"><div><h3>جاهز للتوصيل</h3><p className="muted">عيّن مندوباً لإرسال الطلب للتوصيل.</p></div><label>اختيار المندوب<select value={activeOrder.assignedDriver?.id || ""} onChange={(e) => void assignDriver(e.target.value)}><option value="">اختر مندوباً…</option>{drivers.filter((d) => d.active).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label></div>}
           {["OUT_FOR_DELIVERY", "DELIVERED"].includes(activeOrder.status) && <div className="delivery-summary"><Truck size={18} /><div><b>{activeOrder.assignedDriver?.name || "المندوب"}</b><small>{activeOrder.status === "DELIVERED" ? `تم التحصيل: ${money(activeOrder.collectedAmount || 0, settings.currency)} (${activeOrder.collectionMethod === "CASH" ? "نقداً" : "تحويل"})` : "الطلب خرج للتوصيل"}</small></div></div>}
         </>}
@@ -823,9 +880,9 @@ function AdminPage({ session, setError, setNotice, logout, onInstall }: {
         <small>في iPhone/iPad اختر «مشاركة» ثم «إضافة إلى الشاشة الرئيسية».</small>
       </div>
       <div className="pwa-apps">
-        <WebAppCard title={settings.customerAppName} description="إرسال طلبات البقالة ومتابعة التسعير والتوصيل." href="/c" icon={<ShoppingBasket size={21} />} tone="customer" />
-        <WebAppCard title={settings.driverAppName} description="الطلبات المسندة، موقع العميل، وتأكيد التحصيل." href="/driver" icon={<Truck size={21} />} tone="driver" />
-        <WebAppCard title={`${settings.storeName} - الإدارة`} description="تسعير الطلبات وإدارة المناديب وإعدادات المتجر." href="/admin" icon={<Settings2 size={21} />} tone="admin" />
+        <WebAppCard title={settings.customerAppName} description="إرسال طلبات البقالة ومتابعة التسعير والتوصيل." href="/c" icon={settings.customerAppIcon ? <img className="pwa-custom-icon" src={settings.customerAppIcon} alt="" /> : <ShoppingBasket size={21} />} tone="customer" />
+        <WebAppCard title={settings.driverAppName} description="الطلبات المسندة، موقع العميل، وتأكيد التحصيل." href="/driver" icon={settings.driverAppIcon ? <img className="pwa-custom-icon" src={settings.driverAppIcon} alt="" /> : <Truck size={21} />} tone="driver" />
+        <WebAppCard title={`${settings.storeName} - الإدارة`} description="تسعير الطلبات وإدارة المناديب وإعدادات المتجر." href="/admin" icon={settings.logoUrl ? <img className="pwa-custom-icon" src={settings.logoUrl} alt="" /> : <Settings2 size={21} />} tone="admin" />
       </div>
     </section>}
   </div>;

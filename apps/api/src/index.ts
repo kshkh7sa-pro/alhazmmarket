@@ -61,6 +61,11 @@ function authenticate(req: AuthenticatedRequest, res: Response, next: NextFuncti
     .catch(next);
 }
 
+function optionalAuthenticate(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.headers.authorization) return next();
+  return authenticate(req, res, next);
+}
+
 function allow(...roles: Role[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!req.user || !roles.includes(req.user.role)) return res.status(403).json({ error: "لا تملك صلاحية هذا الإجراء." });
@@ -100,6 +105,7 @@ const orderSelect = {
   total: true,
   quoteExpiresAt: true,
   customerChangeNote: true,
+  staffResponseNote: true,
   assignedDriverId: true,
   assignedDriver: { select: { id: true, name: true } },
   collectionMethod: true,
@@ -107,7 +113,7 @@ const orderSelect = {
   createdAt: true,
   updatedAt: true,
   events: { orderBy: { createdAt: "asc" as const } },
-  photos: { select: { id: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" as const } }
+  photos: { select: { id: true, sender: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" as const } }
 };
 
 async function addEvent(orderId: string, status: OrderStatus, message?: string, tx: Prisma.TransactionClient = prisma) {
@@ -250,6 +256,11 @@ app.delete("/api/push-subscriptions/staff", authenticate, route(async (req, res)
   res.json({ unsubscribed: true });
 }));
 
+const photoAttachmentSchema = z.object({
+  caption: z.string().trim().max(160).default("صنف مرفق بالصورة"),
+  dataUrl: z.string().max(700_000).regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i)
+});
+
 const createOrderSchema = z.object({
   customerName: z.string().trim().min(2).max(100),
   customerPhone: z.string().trim().min(5).max(40),
@@ -258,10 +269,7 @@ const createOrderSchema = z.object({
   latitude: z.number().finite().min(-90).max(90).optional(),
   longitude: z.number().finite().min(-180).max(180).optional(),
   notes: z.string().trim().max(1000).optional(),
-  photos: z.array(z.object({
-    caption: z.string().trim().max(160).default("صنف مرفق بالصورة"),
-    dataUrl: z.string().max(700_000).regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i)
-  })).max(3).default([])
+  photos: z.array(photoAttachmentSchema).max(3).default([])
 }).superRefine((input, ctx) => {
   if (!input.rawText && input.photos.length === 0) {
     ctx.addIssue({ code: "custom", path: ["rawText"], message: "أدخل الطلب أو أرفق صورة منتج." });
@@ -388,7 +396,8 @@ app.post("/api/orders", rateLimit({
         photos: { create: photos.map((photo) => ({
           caption: photo.caption,
           contentType: photo.image!.mimeType,
-          bytes: photo.image!.bytes
+          bytes: photo.image!.bytes,
+          sender: "CUSTOMER" as const
         })) },
         events: { create: { status: "SUBMITTED", message: "تم استلام الطلب." } }
       },
@@ -412,9 +421,9 @@ app.get("/api/orders/:id/track", route(async (req, res) => {
       id: true, customerName: true, rawText: true, address: true, notes: true,
       latitude: true, longitude: true,
       status: true, items: true, deliveryFee: true, total: true, quoteExpiresAt: true,
-      customerChangeNote: true, collectionMethod: true, collectedAmount: true,
+      customerChangeNote: true, staffResponseNote: true, collectionMethod: true, collectedAmount: true,
       createdAt: true, updatedAt: true, events: { orderBy: { createdAt: "asc" } },
-      photos: { select: { id: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" } },
+      photos: { select: { id: true, sender: true, caption: true, contentType: true, createdAt: true }, orderBy: { createdAt: "asc" } },
       assignedDriver: { select: { name: true } }
     }
   });
@@ -538,13 +547,26 @@ app.delete("/api/admin/orders/:id", authenticate, allow(Role.ADMIN), route(async
   res.json({ deleted: true });
 }));
 
-app.get("/api/orders/:id/photos/:photoId", authenticate, allow(Role.ADMIN, Role.RECEIVER, Role.DRIVER), route(async (req, res) => {
-  const user = (req as AuthenticatedRequest).user!;
+app.get("/api/orders/:id/photos/:photoId", optionalAuthenticate, route(async (req, res) => {
+  const user = (req as AuthenticatedRequest).user;
+  const orderId = routeParam(req, "id");
+  if (user && ![Role.ADMIN, Role.RECEIVER, Role.DRIVER].includes(user.role)) {
+    return res.status(403).json({ error: "لا تملك صلاحية عرض هذه الصورة." });
+  }
+  if (user?.role === Role.DRIVER) {
+    const assigned = await prisma.order.findFirst({ where: { id: orderId, assignedDriverId: user.id }, select: { id: true } });
+    if (!assigned) return res.status(404).json({ error: "الصورة غير متاحة لهذا الحساب." });
+  } else if (!user) {
+    const order = await prisma.order.findUnique({ where: { id: orderId }, select: { trackingTokenHash: true } });
+    const trackingToken = req.headers["x-tracking-token"];
+    if (!order || typeof trackingToken !== "string" || !isValidTrackingToken(trackingToken, order.trackingTokenHash)) {
+      return res.status(404).json({ error: "الصورة غير متاحة لهذا الطلب." });
+    }
+  }
   const photo = await prisma.orderPhoto.findFirst({
     where: {
       id: routeParam(req, "photoId"),
-      orderId: routeParam(req, "id"),
-      ...(user.role === Role.DRIVER ? { order: { assignedDriverId: user.id } } : {})
+      orderId
     },
     select: { bytes: true, contentType: true }
   });
@@ -553,7 +575,51 @@ app.get("/api/orders/:id/photos/:photoId", authenticate, allow(Role.ADMIN, Role.
   res.setHeader("Content-Disposition", "inline");
   res.setHeader("Cache-Control", "private, no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
-  res.send(photo.bytes);
+  res.send(Buffer.from(photo.bytes));
+}));
+
+const staffResponseSchema = z.object({
+  note: z.string().trim().max(1000).default(""),
+  photos: z.array(photoAttachmentSchema).max(3).default([])
+}).superRefine((input, ctx) => {
+  if (!input.note && input.photos.length === 0) {
+    ctx.addIssue({ code: "custom", path: ["note"], message: "أضف ملاحظة أو صورة قبل الإرسال." });
+  }
+  const totalBytes = input.photos.reduce((sum, photo) => sum + Buffer.byteLength(photo.dataUrl.split(",")[1], "base64"), 0);
+  if (totalBytes > 1_500_000) {
+    ctx.addIssue({ code: "custom", path: ["photos"], message: "الحجم الإجمالي للصور كبير جداً." });
+  }
+});
+
+app.post("/api/orders/:id/staff-response", authenticate, allow(Role.ADMIN, Role.RECEIVER), route(async (req, res) => {
+  const input = staffResponseSchema.parse(req.body);
+  const existing = await prisma.order.findUnique({ where: { id: routeParam(req, "id") } });
+  if (!existing || existing.status !== "PRICED_PENDING_APPROVAL") {
+    return res.status(409).json({ error: "يمكن إرسال صورة أو ملاحظة عند انتظار موافقة العميل فقط." });
+  }
+  const photos = input.photos.map((photo) => ({ ...photo, image: decodeImageData(photo.dataUrl) }));
+  if (photos.some((photo) => !photo.image)) return res.status(400).json({ error: "إحدى الصور المرفقة ليست صورة صالحة." });
+  const order = await prisma.$transaction(async (tx) => {
+    const updated = await tx.order.update({
+      where: { id: existing.id },
+      data: {
+        staffResponseNote: input.note || null,
+        photos: { create: photos.map((photo) => ({
+          sender: "STAFF" as const,
+          caption: photo.caption || "صورة من المتجر",
+          contentType: photo.image!.mimeType,
+          bytes: photo.image!.bytes
+        })) }
+      },
+      select: orderSelect
+    });
+    await addEvent(existing.id, existing.status, input.note ? `رسالة من المتجر: ${input.note}` : "أرسل المتجر صورة للعميل.", tx);
+    return updated;
+  });
+  if (order.customerId) {
+    await safeCreateNotification("CUSTOMER", order.customerId, "رسالة جديدة من المتجر", "راجع صورة المنتج أو الملاحظة ثم وافق على التسعير أو أرسل ملاحظتك.", "/c");
+  }
+  res.json({ order });
 }));
 
 const priceSchema = z.object({

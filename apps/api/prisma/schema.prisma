@@ -33,6 +33,11 @@ enum NotificationRecipientType {
   CUSTOMER
 }
 
+enum OrderPhotoSender {
+  CUSTOMER
+  STAFF
+}
+
 model User {
   id           String   @id @default(cuid())
   name         String
@@ -66,6 +71,7 @@ model Order {
   total              Decimal         @default(0) @db.Decimal(10, 2)
   quoteExpiresAt     DateTime?
   customerChangeNote String?
+  staffResponseNote  String?
   assignedDriverId   String?
   assignedDriver     User?           @relation("AssignedDriver", fields: [assignedDriverId], references: [id], onDelete: SetNull)
   collectionMethod   CollectionMethod?
@@ -134,6 +140,7 @@ model OrderPhoto {
   id          String   @id @default(cuid())
   orderId     String
   order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  sender      OrderPhotoSender @default(CUSTOMER)
   caption     String
   contentType String
   bytes       Bytes
